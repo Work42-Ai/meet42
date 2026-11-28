@@ -95,9 +95,38 @@ final class MeetingRecorder {
         self.requestFolder = requestFolder
     }
 
+    /// Segments seen so far, by source. Counts only: the text is never kept here or traced.
+    final class SegmentTally: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finals: [String: Int] = [:]
+        private var partials: [String: Int] = [:]
+
+        /// Counts a segment; returns true for the very first one of the recording.
+        func add(source: String, isFinal: Bool) -> Bool {
+            lock.withLock {
+                let first = finals.isEmpty && partials.isEmpty
+                if isFinal { finals[source, default: 0] += 1 } else { partials[source, default: 0] += 1 }
+                return first
+            }
+        }
+
+        var total: Int { lock.withLock { finals.values.reduce(0, +) + partials.values.reduce(0, +) } }
+
+        func snapshot() -> [String: Any] {
+            lock.withLock {
+                [
+                    "finalMicrophone": finals["microphone", default: 0], "finalSystemAudio": finals["systemAudio", default: 0],
+                    "partialMicrophone": partials["microphone", default: 0], "partialSystemAudio": partials["systemAudio", default: 0],
+                    "segments": finals.values.reduce(0, +) + partials.values.reduce(0, +),
+                ]
+            }
+        }
+    }
+
     private final class Running {
         let recording: AudioRecording
         let writer: ConversationWriter
+        let tally = SegmentTally()
         var levels: Task<Void, Never>?
         var transcript: Task<Void, Never>?
 
@@ -153,15 +182,32 @@ final class MeetingRecorder {
         let request = AudioRecordingRequest(
             sources: [.microphone, .systemAudio], directory: "\(requestFolder)/recordings/\(recordingId)",
             microphoneDevice: Self.selectedMicrophone(in: folder))
+        // The microphone and system-audio permissions are asked by Work42 inside `startRecording`; the extension sees only the
+        // outcome, so that is what is traced (`permission-granted` / `permission-denied` below).
+        Meet42Trace.log("record", "start-begin", [
+            "recordingId": recordingId, "app": app, "agent": services.ownedByAgent, "sources": "microphone,systemAudio",
+            "micDevice": request.microphoneDevice ?? "default", "permissions": "asked-by-host",
+        ])
         let recording: AudioRecording
         do {
             recording = try await services.audio.startRecording(request)
         } catch {
             active = nil
             let failure = Self.failure(for: error)
-            Meet42Trace.log("record", "start-failed", ["reason": failure.reason, "message": failure.message])
+            if failure.reason.hasSuffix("_denied") {
+                Meet42Trace.log("record", "permission-denied", [
+                    "recordingId": recordingId, "source": failure.reason == "microphone_denied" ? "microphone" : "systemAudio",
+                    "message": failure.message,
+                ])
+            }
+            Meet42Trace.log("record", "start-failed", [
+                "recordingId": recordingId, "reason": failure.reason, "message": failure.message,
+                "error": String(describing: error),
+            ])
             return .failed(reason: failure.reason, message: failure.message)
         }
+        Meet42Trace.log("record", "permission-granted", ["recordingId": recordingId, "source": "microphone,systemAudio", "via": "startRecording-ok"])
+        Meet42Trace.log("record", "start-ok", ["recordingId": recordingId, "hostRecordingId": recording.id.uuidString])
 
         let writer = ConversationWriter(file: URL(fileURLWithPath: dir).appendingPathComponent("conversation.jsonl"))
         let state = Running(recording: recording, writer: writer)
@@ -171,16 +217,35 @@ final class MeetingRecorder {
             for await _ in recording.levels {}
             self?.captureEnded(recordingId: recordingId)
         }
+        let tally = state.tally
         state.transcript = Task {
             // Transcription failing (the speech permission, the on-device model) does not end the recording: the audio is
             // still being kept, as it was when the daemon's transcription failed to start.
+            Meet42Trace.log("record", "speech-subscribed", ["recordingId": recordingId, "hostRecordingId": recording.id.uuidString, "partialResults": true])
             do {
                 // Partial lines go beside the conversation (the tile shows them as they grow); only a final line is kept in it.
                 for try await segment in services.speech.liveTranscript(of: recording.id, partialResults: true) {
+                    let source = segment.source == .systemAudio ? "systemAudio" : "microphone"
+                    if tally.add(source: source, isFinal: segment.isFinal) {
+                        Meet42Trace.log("record", "first-segment", ["recordingId": recordingId, "source": source, "final": segment.isFinal])
+                    }
                     if segment.isFinal { writer.append(segment) } else { writer.setPartial(segment) }
                 }
+                let counts = tally.snapshot()
+                if Task.isCancelled {
+                    Meet42Trace.log("record", "transcript-ended", counts.merging(["recordingId": recordingId, "how": "cancelled"]) { $1 })
+                } else {
+                    Meet42Trace.log("record", "transcript-ended", counts.merging(["recordingId": recordingId, "how": "normal"]) { $1 })
+                    // The stream finished without an error and without a word: the speech service never produced anything.
+                    if tally.total == 0 {
+                        Meet42Trace.log("record", "transcript-empty", ["recordingId": recordingId, "segments": 0, "how": "normal"])
+                    }
+                }
             } catch {
-                Meet42Trace.log("record", "transcription-failed", ["error": String(describing: error)])
+                Meet42Trace.log("record", "transcript-ended", tally.snapshot().merging(["recordingId": recordingId, "how": error is CancellationError ? "cancelled" : "error"]) { $1 })
+                Meet42Trace.log("record", "transcription-failed", [
+                    "recordingId": recordingId, "error": String(describing: error), "segments": tally.total,
+                ])
             }
         }
         Meet42Trace.log("record", "start-claimed", ["recordingId": recordingId, "app": app, "agent": services.ownedByAgent])
@@ -191,21 +256,31 @@ final class MeetingRecorder {
 
     /// Ends the recording in `dir` (or whichever is running when `dir` is nil). Returns false when none matches.
     @discardableResult
-    func stop(dir: String? = nil) async -> Bool {
-        guard let active, let state = running, dir == nil || Self.sameFolder(active.dir, dir ?? "") else { return false }
+    /// `by` says who asked: `tile`, `pill`, `agent` (the meeting agent or an agent tool) or `calendar`.
+    func stop(dir: String? = nil, by: String = "unknown") async -> Bool {
+        guard let active, let state = running, dir == nil || Self.sameFolder(active.dir, dir ?? "") else {
+            Meet42Trace.log("record", "stop-ignored", ["by": by, "reason": active == nil ? "not-recording" : "other-recording"])
+            return false
+        }
+        Meet42Trace.log("record", "stop-requested", [
+            "recordingId": active.recordingId, "by": by,
+            "elapsedSeconds": Int(Date().timeIntervalSince(active.startedAt)),
+        ])
         // Out of the way first, so a second stop (the pill and the tile pressed together) finds nothing to end.
         running = nil
         self.active = nil
         do {
-            _ = try await state.recording.stop()
+            let files = try await state.recording.stop()
+            Meet42Trace.log("record", "stop-capture-ok", ["recordingId": active.recordingId, "files": files.count])
         } catch {
-            Meet42Trace.log("record", "stop-error", ["error": String(describing: error)])
+            Meet42Trace.log("record", "stop-error", ["recordingId": active.recordingId, "error": String(describing: error)])
         }
         state.levels?.cancel()
         // The last words are still being recognized when capture ends: give them a moment, then let go.
         await Self.finish(state.transcript, within: transcriptGrace)
         state.writer.clearAllPartials()
-        Meet42Trace.log("record", "stop-finalized", ["recordingId": active.recordingId])
+        Meet42Trace.log("record", "stop-segments", state.tally.snapshot().merging(["recordingId": active.recordingId]) { $1 })
+        Meet42Trace.log("record", "stop-finalized", ["recordingId": active.recordingId, "by": by])
         return true
     }
 
@@ -213,9 +288,14 @@ final class MeetingRecorder {
     private func captureEnded(recordingId: String) {
         guard let active, active.recordingId == recordingId else { return }
         running?.transcript?.cancel()
+        // The reason is not on the wire: the levels stream just finished. Work42 ending it (quit, session gone, a permission
+        // withdrawn) and a dropped connection look the same from here; the host's `com.work42.extension` log tells them apart.
+        Meet42Trace.log("record", "capture-ended", (running?.tally.snapshot() ?? [:]).merging([
+            "recordingId": recordingId, "reason": "levels-stream-ended-without-stop", "stopRequested": false,
+            "elapsedSeconds": Int(Date().timeIntervalSince(active.startedAt)),
+        ]) { $1 })
         running = nil
         self.active = nil
-        Meet42Trace.log("record", "capture-ended", ["recordingId": recordingId])
     }
 
     /// Waits for `task` to end, but no longer than `grace`, then cancels it. A race, not a task group: a group would wait for the

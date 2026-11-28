@@ -2521,7 +2521,7 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
                 guard await Self.seedExistingSession(
                     existing, metadata: metadata, tools: s.tools
                 ) else {
-                    await MeetingRecorder.shared.stop(dir: recording.dir)
+                    await MeetingRecorder.shared.stop(dir: recording.dir, by: "calendar")
                     self.showFailure(meeting, message: "Couldn't prepare the session")
                     return
                 }
@@ -2531,7 +2531,7 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
                     name: meeting.sessionName, eventId: meeting.eventId, storage: metadata, tools: s.tools
                 ) else {
                     Meet42Trace.log("detect", "start-aborted", ["callId": callId, "reason": "mint-failed"])
-                    await MeetingRecorder.shared.stop(dir: recording.dir)
+                    await MeetingRecorder.shared.stop(dir: recording.dir, by: "calendar")
                     self.showFailure(meeting, message: "Couldn't create the session")
                     return
                 }

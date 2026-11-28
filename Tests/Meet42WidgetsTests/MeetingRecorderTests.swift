@@ -232,6 +232,95 @@ struct MeetingRecorderTests {
         await recorder.stop()
     }
 
+    // MARK: Trace
+
+    /// The `record` trace lines of one recording, oldest first (the trace is the app-wide file, so the id picks ours).
+    private func trace(of recordingId: String) -> [[String: Any]] {
+        let url = RealHome.meet42Folder.appendingPathComponent("trace.jsonl")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").compactMap { line -> [String: Any]? in
+            guard line.contains(recordingId),
+                  let row = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return nil }
+            return row
+        }
+    }
+
+    private func events(of recordingId: String) -> [String] { trace(of: recordingId).compactMap { $0["evt"] as? String } }
+
+    @Test("a transcript stream that ends normally with no segment is traced as empty")
+    func emptyTranscriptIsTraced() async throws {
+        let work42 = FakeWork42()
+        let recorder = recorder(folder())
+        guard case .started(let id, _) = await recorder.start(services: work42.services, app: "Manual", bundleId: "") else {
+            Issue.record("the start failed"); return
+        }
+        try await eventually("the live transcript to open") { work42.transcribedRecording != nil }
+        work42.finishTranscript()
+        try await eventually("transcript-empty") { events(of: id).contains("transcript-empty") }
+        let ended = try #require(trace(of: id).first { $0["evt"] as? String == "transcript-ended" })
+        #expect(ended["how"] as? String == "normal" && ended["segments"] as? Int == 0)
+        await recorder.stop()
+    }
+
+    @Test("a transcript stream that fails is traced as an error with its text, and is not called empty")
+    func failedTranscriptIsTraced() async throws {
+        let work42 = FakeWork42()
+        work42.transcriptFailure = WidgetServiceError(message: "speech model missing")
+        let recorder = recorder(folder())
+        guard case .started(let id, _) = await recorder.start(services: work42.services, app: "Manual", bundleId: "") else {
+            Issue.record("the start failed"); return
+        }
+        try await eventually("transcription-failed") { events(of: id).contains("transcription-failed") }
+        let ended = try #require(trace(of: id).first { $0["evt"] as? String == "transcript-ended" })
+        #expect(ended["how"] as? String == "error")
+        #expect((trace(of: id).first { $0["evt"] as? String == "transcription-failed" }?["error"] as? String)?.contains("speech model missing") == true)
+        #expect(!events(of: id).contains("transcript-empty"))
+        await recorder.stop()
+    }
+
+    @Test("start and stop leave a step-by-step trace: first segment, who stopped, counts per source")
+    func stepsAreTraced() async throws {
+        let work42 = FakeWork42()
+        let recorder = recorder(folder())
+        guard case .started(let id, let dir) = await recorder.start(services: work42.services, app: "Manual", bundleId: "") else {
+            Issue.record("the start failed"); return
+        }
+        try await eventually("the live transcript to open") { work42.transcribedRecording != nil }
+        work42.say("hello", from: .systemAudio)
+        work42.say("hi", from: .microphone)
+        work42.say("again", from: .microphone)
+        try await eventually("three lines") { (try? lines(in: dir).count) == 3 }
+        #expect(await recorder.stop(dir: dir, by: "tile"))
+
+        let names = events(of: id)
+        for step in ["start-begin", "permission-granted", "start-ok", "speech-subscribed", "first-segment", "stop-requested", "stop-segments", "stop-finalized"] {
+            #expect(names.contains(step), "missing \(step) in \(names)")
+        }
+        #expect(names.filter { $0 == "first-segment" }.count == 1)
+        #expect(trace(of: id).first { $0["evt"] as? String == "first-segment" }?["source"] as? String == "systemAudio")
+        #expect(trace(of: id).first { $0["evt"] as? String == "stop-requested" }?["by"] as? String == "tile")
+        let counts = try #require(trace(of: id).first { $0["evt"] as? String == "stop-segments" })
+        #expect(counts["finalMicrophone"] as? Int == 2 && counts["finalSystemAudio"] as? Int == 1)
+        // Metadata only: no spoken word reaches the trace.
+        #expect(!trace(of: id).contains { ($0.values.compactMap { $0 as? String }).contains { $0.contains("hello") || $0.contains("again") } })
+    }
+
+    @Test("a refused permission and a capture Work42 ended by itself are traced with the recording's id")
+    func refusalAndCaptureEndAreTraced() async throws {
+        let work42 = FakeWork42()
+        work42.startFailure = PluginPermissionError.denied(.microphone, message: "No microphone for you.")
+        let recorder = recorder(folder())
+        _ = await recorder.start(services: work42.services, app: "Manual", bundleId: "")
+        work42.startFailure = nil
+        guard case .started(let id, let dir) = await recorder.start(services: work42.services, app: "Manual", bundleId: "") else {
+            Issue.record("the start failed"); return
+        }
+        work42.endCapture()
+        try await eventually("the slot to be released") { !recorder.isRecording(dir: dir) }
+        let ended = try #require(trace(of: id).first { $0["evt"] as? String == "capture-ended" })
+        #expect(ended["reason"] as? String == "levels-stream-ended-without-stop" && ended["stopRequested"] as? Bool == false)
+    }
+
     // MARK: Stop
 
     @Test("stop names its recording: another folder stops nothing, and nothing running is not an error")

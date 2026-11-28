@@ -245,7 +245,7 @@ enum MeetRecordingTools {
             throw PluginToolFailure(code: "not_recording", message: "this session has no recording running",
                                     suggestion: "read recording_status to see whether any recording is running")
         }
-        _ = await recorder.stop(dir: dir)
+        _ = await recorder.stop(dir: dir, by: "agent")
         _ = await setMeetingValue("ended_at", isoNow(), tools: services.tools)
         try? await services.pill.dismiss(widgetId: "recording")
         return await status(context, recorder: recorder)

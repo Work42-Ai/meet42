@@ -636,7 +636,7 @@ private final class RecordingMeetingModel {
         // Ends capture and lets the transcript write its last words. A recording that already ended (Work42 lost it, or the other
         // control stopped it first) needs no stopping: the meeting is still marked over below.
         if MeetingRecorder.shared.isRecording(dir: recordingDir) {
-            await MeetingRecorder.shared.stop(dir: recordingDir)
+            await MeetingRecorder.shared.stop(dir: recordingDir, by: reason)
         }
         stopHeartbeat()
         guard await setMeetingValue("ended_at", isoNow(), tools: services.tools) else {
@@ -783,6 +783,39 @@ private enum MicCache {
     }
 }
 
+// MARK: - Microphone poll gate
+
+/// When the tile may next run `meet42 mics --json`, and whether a failure is worth a trace line. The poll runs every 2 s; once a
+/// run fails it waits 30 s, and an error identical to the last one is not traced again until a run succeeds.
+struct MicPollGate {
+    static let interval: TimeInterval = 2
+    static let backoffInterval: TimeInterval = 30
+
+    private var nextAttempt = Date.distantPast
+    private var lastError: String?
+    private(set) var consecutiveFailures = 0
+
+    func isDue(now: Date = Date()) -> Bool { now >= nextAttempt }
+
+    /// Returns true when this run ended a streak of failures (so the recovery is worth a line).
+    @discardableResult
+    mutating func succeeded(now: Date = Date()) -> Bool {
+        let recovered = consecutiveFailures > 0
+        consecutiveFailures = 0
+        lastError = nil
+        nextAttempt = now.addingTimeInterval(Self.interval)
+        return recovered
+    }
+
+    /// `shouldLog` is true for an error that differs from the previous failure's.
+    mutating func failed(_ error: String, now: Date = Date()) -> (shouldLog: Bool, retryAfter: TimeInterval) {
+        consecutiveFailures += 1
+        nextAttempt = now.addingTimeInterval(Self.backoffInterval)
+        defer { lastError = error }
+        return (error != lastError, Self.backoffInterval)
+    }
+}
+
 // MARK: - RecordingWidget
 
 @Observable
@@ -820,6 +853,16 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
 
     /// The last device count written to the trace, so the 2-second poll logs only changes.
     @ObservationIgnored private var lastLoggedMicCount = -1
+    @ObservationIgnored private var micPoll = MicPollGate()
+
+    private func micFailed(_ event: String, error: String, extra: [String: Any] = [:]) {
+        let outcome = micPoll.failed(error)
+        guard outcome.shouldLog else { return }
+        var fields = extra
+        fields["error"] = error
+        fields["retryInSeconds"] = Int(MicPollGate.backoffInterval)
+        Meet42Trace.log("recording", event, fields)
+    }
 
     /// Active session services — set in `activate`, cleared in `deactivate`.
     @ObservationIgnored private var services: SessionServices? = nil
@@ -951,7 +994,7 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
     /// Ends this session's recording, then marks the meeting over (`ended_at`) and takes the pill down.
     private func endManualRecording(_ svc: SessionServices, sessionId: String) async {
         guard let recordingDir = await fetchRecordingDir(services: svc) else { return }
-        await MeetingRecorder.shared.stop(dir: recordingDir)
+        await MeetingRecorder.shared.stop(dir: recordingDir, by: "tile")
         _ = await setMeetingValue("ended_at", isoNow(), tools: svc.tools)
         do { try await svc.pill.dismiss(widgetId: "recording") } catch { Meet42Trace.pillFailed("dismiss", sessionId: sessionId, error) }
         Meet42Trace.log("recording", "manual-stop", ["sessionId": sessionId])
@@ -1002,26 +1045,30 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
         recordingStartedAt = snapshot.startedAt
     }
 
-    /// Shell `meet42 mics --json` and refresh the cached `micOptions` list.
+    /// Shell `meet42 mics --json` and refresh the cached `micOptions` list. A failure is traced once per distinct error and
+    /// the next attempt waits `MicPollGate.backoffInterval`, so a broken shell does not log (and spawn) every 2 s.
     private func refreshMicOptions() async {
-        guard let svc = services else { return }
-        guard let result = try? await svc.shell.run(command: "meet42 mics --json") else {
-            Meet42Trace.log("recording", "mics-shell-failed", [:])
+        guard let svc = services, micPoll.isDue() else { return }
+        let result: WidgetShellResult
+        do {
+            result = try await svc.shell.run(command: "meet42 mics --json")
+        } catch {
+            micFailed("mics-shell-failed", error: String(describing: error))
             return
         }
         guard result.exitCode == 0 else {
-            Meet42Trace.log("recording", "mics-exit-nonzero", [
-                "exit": String(result.exitCode),
-                "stderr": String(result.stderr.prefix(200)),
-            ])
+            micFailed("mics-exit-nonzero", error: "exit \(result.exitCode): \(result.stderr.prefix(200))",
+                      extra: ["exit": String(result.exitCode), "stderr": String(result.stderr.prefix(200))])
             return
         }
         guard let data = result.stdout.data(using: .utf8),
               let rows = try? JSONSerialization.jsonObject(with: data)
                   as? [[String: Any]] else {
-            Meet42Trace.log("recording", "mics-unparseable", ["stdout": String(result.stdout.prefix(200))])
+            micFailed("mics-unparseable", error: "unparseable output",
+                      extra: ["stdout": String(result.stdout.prefix(200))])
             return
         }
+        if micPoll.succeeded() { Meet42Trace.log("recording", "mics-recovered", [:]) }
         MicCache.write(rows)
         if rows.count != lastLoggedMicCount {
             lastLoggedMicCount = rows.count
