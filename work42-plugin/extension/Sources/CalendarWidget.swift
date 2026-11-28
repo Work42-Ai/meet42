@@ -268,9 +268,9 @@ final class CLICalendarStore {
     @ObservationIgnored private let services: SessionServices
     @ObservationIgnored private var timer: Timer?
 
-    /// One event in full (`meet42 show <id> --json`), for the event popup.
+    /// One event in full, for the event popup: from the calendars, else the row meet42 kept (`meet42 show <id> --json`).
     func loadMeetEvent(_ id: String) async -> MeetEventState {
-        await MeetEventLoader.load(eventID: id, calendar: services.calendar)
+        await MeetEventLoader.load(eventID: id, calendar: services.calendar, shell: services.shell)
     }
 
     /// Creates the event's session in the foreground through the app's global `session.open` intent, so Work42
