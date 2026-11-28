@@ -1229,7 +1229,7 @@ private struct RecordingTileView: View {
         }
         .task {
             while !Task.isCancelled {
-                if case .loaded(let event) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage) {
+                if case .loaded(let event) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage, shell: services.shell) {
                     eventState.currentUser = event.attendees.first(where: { $0.isCurrentUser })
                 }
                 account = await services.account?.currentUser()

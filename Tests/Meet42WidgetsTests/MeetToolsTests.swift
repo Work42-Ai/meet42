@@ -31,6 +31,30 @@ private nonisolated final class MemoryStorage: WidgetStorageService, @unchecked 
     nonisolated func delete(key: String) async throws {}
 }
 
+private nonisolated final class RecordingShell: WidgetShellService, @unchecked Sendable {
+    private let lock = NSLock()
+    private var ran: [String] = []
+    private let stdout: String
+    private let exitCode: Int32
+
+    init(stdout: String, exitCode: Int32) { self.stdout = stdout; self.exitCode = exitCode }
+
+    var commands: [String] { lock.withLock { ran } }
+
+    nonisolated func run(command: String) async throws -> WidgetShellResult {
+        lock.withLock { ran.append(command) }
+        return WidgetShellResult(stdout: stdout, stderr: "", exitCode: exitCode)
+    }
+}
+
+private extension ISO8601DateFormatter {
+    static var fractional: ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }
+}
+
 private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
 private func event(_ id: String, daysFromNow: Double, title: String = "Standup") -> CalendarEvent {
@@ -130,6 +154,94 @@ struct MeetToolsTests {
         if case .failed = await MeetEventLoader.load(eventID: "e1", calendar: calendar, now: now) {} else {
             Issue.record("a calendar error fails the load")
         }
+    }
+
+    // MARK: composite (mirror) ids
+
+    /// The id calendar.db keeps: the host's event id, then the occurrence start.
+    private static let composite = "4FD6E401-12D0-4A82-910A-D39DAD927325:tmh33p3l7qd7m0eqn7q3s3ttf8@google.com:2026-11-28T22:00:00.000Z"
+    private static let hostID = "4FD6E401-12D0-4A82-910A-D39DAD927325:tmh33p3l7qd7m0eqn7q3s3ttf8@google.com"
+    private static let occurrence = ISO8601DateFormatter.fractional.date(from: "2026-11-28T22:00:00.000Z")!
+
+    private func occurrenceEvent(_ id: String, title: String, at start: Date = occurrence) -> CalendarEvent {
+        CalendarEvent(id: id, title: title, start: start, end: start.addingTimeInterval(3600), calendar: "Run")
+    }
+
+    @Test("a mirror id resolves to the event with that host id and start, among others at the same time")
+    func compositeResolves() async throws {
+        let other = "AAAAAAAA-0000-4000-8000-000000000000:other-uid@google.com"
+        let calendar = FakeCalendar([
+            occurrenceEvent(other, title: "Other calendar"),
+            occurrenceEvent(Self.hostID, title: "Run: Long Distance"),
+            // the same series a week earlier: same host id, another occurrence
+            occurrenceEvent(Self.hostID, title: "Earlier occurrence", at: Self.occurrence.addingTimeInterval(-7 * 86_400)),
+        ])
+        let found = try await MeetEventLoader.find(eventID: Self.composite, calendar: calendar, now: now)
+        #expect(found?.title == "Run: Long Distance")
+        // a narrow read around the occurrence, not the 2 x 365-day windows
+        #expect(calendar.windows.count == 1)
+        #expect(calendar.windows[0].1.timeIntervalSince(calendar.windows[0].0) <= 2 * 86_400)
+    }
+
+    @Test("a mirror id picks the occurrence, not another of the same series")
+    func compositePicksOccurrence() async throws {
+        let calendar = FakeCalendar([
+            occurrenceEvent(Self.hostID, title: "Next week", at: Self.occurrence.addingTimeInterval(7 * 86_400)),
+            occurrenceEvent(Self.hostID, title: "This one", at: Self.occurrence.addingTimeInterval(0.4)),
+        ])
+        #expect(try await MeetEventLoader.find(eventID: Self.composite, calendar: calendar, now: now)?.title == "This one")
+        #expect(try await MeetEventLoader.find(eventID: Self.hostID + ":2030-01-01T00:00:00.000Z", calendar: calendar, now: now) == nil)
+    }
+
+    @Test("a plain id still resolves, and a mirror id equal to a service id resolves as is")
+    func plainStillResolves() async throws {
+        let calendar = FakeCalendar([event("plain", daysFromNow: 1), occurrenceEvent(Self.composite, title: "Verbatim")])
+        #expect(try await MeetEventLoader.find(eventID: "plain", calendar: calendar, now: now)?.id == "plain")
+        #expect(try await MeetEventLoader.find(eventID: Self.composite, calendar: calendar, now: now)?.title == "Verbatim")
+    }
+
+    @Test("a mirror id the calendars do not have falls back to the row meet42 kept, and a missing one still fails")
+    func compositeFallsBackToMirror() async throws {
+        let row = """
+        {"id":"\(Self.composite)","calendarId":"C185CB69","calendarTitle":"Run","source":"google","title":"Run: Long Distance",
+         "status":"confirmed","startsAt":"2026-11-28T22:00:00.000Z","endsAt":"2026-11-28T23:00:00.000Z","allDay":false,
+         "attendees":[],"notesHTML":"<p>easy</p>"}
+        """
+        let calendar = FakeCalendar([])
+        let shell = RecordingShell(stdout: row, exitCode: 0)
+        let state = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: shell, now: now)
+        if case .loaded(let loaded) = state {
+            #expect(loaded.title == "Run: Long Distance")
+            #expect(loaded.notesHTML == "<p>easy</p>")
+            #expect(loaded.startsAt == Self.occurrence)
+        } else {
+            Issue.record("the mirror row was not used")
+        }
+        #expect(shell.commands == ["meet42 show '\(Self.composite)' --json"])
+
+        let missing = RecordingShell(stdout: "", exitCode: 1)
+        if case .failed(_, let message) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: missing, now: now) {
+            #expect(message.contains("no longer"))
+        } else {
+            Issue.record("an event in neither place must fail")
+        }
+        // a calendar error also falls back to the row
+        calendar.failure = WidgetServiceError.hostLacks("calendar")
+        if case .loaded = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: shell, now: now) {} else {
+            Issue.record("a calendar error should fall back to the row")
+        }
+    }
+
+    @Test("the calendar wins over the mirror when it has the event")
+    func calendarBeatsMirror() async {
+        let shell = RecordingShell(stdout: "", exitCode: 1)
+        let calendar = FakeCalendar([occurrenceEvent(Self.hostID, title: "Live")])
+        if case .loaded(let loaded) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: shell, now: now) {
+            #expect(loaded.title == "Live")
+        } else {
+            Issue.record("not loaded")
+        }
+        #expect(shell.commands.isEmpty)
     }
 
     // MARK: declarations
