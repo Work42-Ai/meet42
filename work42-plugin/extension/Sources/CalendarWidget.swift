@@ -3043,21 +3043,29 @@ private struct CalendarHeaderView: View {
     let widget: CalendarWidget
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: DT.s8) {
+        // `.center`, not a text baseline: a baseline alignment lets the labels' metrics move the reported baseline,
+        // and `headerRoot()` is what keeps this root's size independent of its content.
+        HStack(alignment: .center, spacing: DT.s8) {
             if let store = widget.store {
                 Text(CalendarRootView.periodLabel(store))
                     .font(.system(size: DT.f13, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(detail(store))
                     .font(.system(size: DT.f11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             } else {
                 Text(widget.title)
                     .font(.system(size: DT.f13, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             Spacer(minLength: 0)
         }
-        .lineLimit(1)
+        .headerRoot()
     }
 
     private func detail(_ store: CLICalendarStore) -> String {
