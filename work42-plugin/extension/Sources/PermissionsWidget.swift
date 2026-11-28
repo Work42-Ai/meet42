@@ -112,17 +112,26 @@ final class PermissionsModel {
     var cli: Meet42CLIInfo?
     var cliChecked = false
     var busy: Set<PluginPermission> = []
+    /// What Work42 said about the last Grant press that did not end in a grant, by row.
+    var notices: [PluginPermission: String] = [:]
 
     @ObservationIgnored var services: SessionServices?
+    /// Work42's permissions service when it is not the session's (tests).
+    @ObservationIgnored var permissionService: (any WidgetPermissionService)?
+    /// How long Grant waits for Work42's question. Work42 gives up on an unanswered question after 120 s; this is a little longer,
+    /// so the host's own message normally arrives first and this only catches a call that never returns.
+    @ObservationIgnored var requestTimeout: Duration = .seconds(130)
+
+    private var permissionsAPI: (any WidgetPermissionService)? { permissionService ?? services?.permissions }
 
     /// Reads the four statuses. The command line is looked for the first time and when `recheckCLI` is set (the person pressed
     /// Check again), not on every poll: it costs a process.
     func refresh(recheckCLI: Bool = false) async {
-        guard let services else { return }
+        guard let permissions = permissionsAPI else { return }
         var rows: [PermissionRow] = []
         for info in PermissionInfo.all {
             do {
-                rows.append(PermissionRow(permission: info.permission, status: try await services.permissions.status(info.permission)))
+                rows.append(PermissionRow(permission: info.permission, status: try await permissions.status(info.permission)))
             } catch {
                 phase = .failed((error as? WidgetServiceError)?.errorDescription ?? error.localizedDescription)
                 return
@@ -149,10 +158,26 @@ final class PermissionsModel {
     }
 
     func request(_ permission: PluginPermission) async {
-        guard let services, !busy.contains(permission) else { return }
+        guard let permissions = permissionsAPI, !busy.contains(permission) else { return }
         busy.insert(permission)
+        // The button comes back whatever happens to the question: answered, refused, failed, or never shown.
         defer { busy.remove(permission) }
-        _ = try? await services.permissions.request(permission)
+        notices[permission] = nil
+        let name = permission.rawValue
+        Meet42Trace.log("permissions", "grant-begin", ["permission": name])
+        let unanswered = "The question was not answered. Press Grant to be asked again."
+        switch await boundedCall(timeout: requestTimeout, { try await permissions.request(permission) }) {
+        case .value(let status):
+            Meet42Trace.log("permissions", "grant-returned", ["permission": name, "status": String(describing: status)])
+            if status == .notAsked { notices[permission] = unanswered }
+        case .failed(let error):
+            let message = (error as? WidgetServiceError)?.errorDescription ?? error.localizedDescription
+            Meet42Trace.log("permissions", "grant-failed", ["permission": name, "message": message])
+            notices[permission] = message
+        case .timedOut:
+            Meet42Trace.log("permissions", "grant-timeout", ["permission": name, "afterSeconds": "\(requestTimeout.components.seconds)"])
+            notices[permission] = unanswered
+        }
         await refresh()
     }
 
@@ -321,6 +346,9 @@ private struct PermissionRowView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(info?.title ?? row.permission.displayName).font(.system(size: DT.f10, weight: .semibold))
                 Text(info?.purpose ?? "").font(.system(size: DT.f9)).foregroundStyle(.secondary)
+                if let notice = model.notices[row.permission] {
+                    Text(notice).font(.system(size: DT.f9)).foregroundStyle(DT.amber)
+                }
             }
             Spacer(minLength: DT.s8)
             pill
