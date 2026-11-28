@@ -2751,18 +2751,14 @@ struct SessionStartResult: Decodable {
 
 @Observable
 @MainActor
-final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackground, Work42WidgetCustomHeader,
+final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackground,
     Work42WidgetActionPopovers {
     let id = "calendar"
     let title = "Meet42 Calendar"
     let icon = "calendar"
-    /// The period being shown ("October 2026 · Oct 25 — Oct 31 · 67 events") lives in the tile header, not as
-    /// a block above the grid; the body keeps the default 16 pt inset.
+    /// No custom header scene: hosting one crashed the extension in AppKit's header layout, so Work42 draws the
+    /// default title header and the body keeps the default 16 pt inset.
     var contentPadding: Double { 16 }
-
-    func makeHeaderView() -> AnyView {
-        AnyView(CalendarHeaderView(widget: self))
-    }
 
     /// The ⚙ intent's per-calendar AI assistance panel, shown by Work42 in a popover anchored to the ⚙ button.
     func actionAreaPopover(for intentName: String, dismiss: @escaping @MainActor () -> Void) -> AnyView? {
@@ -3032,46 +3028,6 @@ private struct CalendarSettingsPopoverHost: View {
             setMode: { id, mode in store.setCalendarMode(id, mode) },
             setType: { id, typeId in store.setCalendarType(id, typeId) }
         )
-    }
-}
-
-// MARK: - CalendarHeaderView
-
-/// The tile header: the period in the title's place, its range and event count beside it. Reads the widget's
-/// observable store, so it follows the date stepper and the view menu live.
-private struct CalendarHeaderView: View {
-    let widget: CalendarWidget
-
-    var body: some View {
-        // `.center`, not a text baseline: a baseline alignment lets the labels' metrics move the reported baseline,
-        // and `headerRoot()` is what keeps this root's size independent of its content.
-        HStack(alignment: .center, spacing: DT.s8) {
-            if let store = widget.store {
-                Text(CalendarRootView.periodLabel(store))
-                    .font(.system(size: DT.f13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text(detail(store))
-                    .font(.system(size: DT.f11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            } else {
-                Text(widget.title)
-                    .font(.system(size: DT.f13, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 0)
-        }
-        .headerRoot()
-    }
-
-    private func detail(_ store: CLICalendarStore) -> String {
-        [CalendarRootView.periodSubLabel(store), CalendarRootView.subtitle(store)]
-            .filter { !$0.isEmpty }
-            .joined(separator: " \u{00B7} ")
     }
 }
 

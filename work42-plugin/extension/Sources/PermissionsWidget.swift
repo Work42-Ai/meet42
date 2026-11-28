@@ -191,7 +191,7 @@ final class PermissionsModel {
 
 @MainActor
 @Observable
-final class PermissionsWidget: Work42Widget, Work42WidgetCustomHeader {
+final class PermissionsWidget: Work42Widget {
 
     let id = "permissions"
     let title = "meet42 permissions"
@@ -214,28 +214,6 @@ final class PermissionsWidget: Work42Widget, Work42WidgetCustomHeader {
         return AnyView(PermissionsBody(model: model))
     }
 
-    func makeHeaderView() -> AnyView {
-        AnyView(PermissionsHeader(model: model))
-    }
-}
-
-// MARK: - Header
-
-private struct PermissionsHeader: View {
-    let model: PermissionsModel
-
-    var body: some View {
-        HStack(spacing: DT.s8) {
-            WidgetHeaderTitle(name: "meet42 permissions")
-            Spacer(minLength: DT.s8)
-            HeaderPill([
-                HeaderSegment(id: "refresh", systemImage: "arrow.clockwise", label: "Check again") {
-                    Task { await model.refresh(recheckCLI: true) }
-                }
-            ])
-        }
-        .headerRoot()
-    }
 }
 
 // MARK: - Body
