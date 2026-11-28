@@ -17,6 +17,8 @@ private nonisolated final class FakeWork42: WidgetAudioService, WidgetSpeechServ
     private var recordingId = UUID()
     var startFailure: (any Error)?
     var transcriptFailure: (any Error)?
+    /// Where `startRecording` writes its name, to tell what came before it.
+    var order: CallOrder?
 
     var requests: [AudioRecordingRequest] { lock.withLock { startRequests } }
     var stopCount: Int { lock.withLock { stops } }
@@ -24,6 +26,7 @@ private nonisolated final class FakeWork42: WidgetAudioService, WidgetSpeechServ
     var hostRecordingId: UUID { lock.withLock { recordingId } }
 
     func startRecording(_ request: AudioRecordingRequest) async throws -> AudioRecording {
+        order?.note("startRecording")
         if let startFailure { throw startFailure }
         let (levels, continuation) = AsyncStream<AudioLevels>.makeStream()
         let id = UUID()
@@ -60,6 +63,49 @@ private nonisolated final class FakeWork42: WidgetAudioService, WidgetSpeechServ
     }
 
     @MainActor var services: RecorderServices { RecorderServices(audio: self, speech: self) }
+
+    @MainActor func services(permissions: any WidgetPermissionService) -> RecorderServices {
+        RecorderServices(audio: self, speech: self, permissions: permissions)
+    }
+}
+
+/// The order things were called in, across fakes.
+private nonisolated final class CallOrder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: [String] = []
+    var calls: [String] { lock.withLock { names } }
+    func note(_ name: String) { lock.withLock { names.append(name) } }
+}
+
+/// Work42's permissions service, scripted by the test.
+private nonisolated final class FakePermissions: WidgetPermissionService, @unchecked Sendable {
+    enum Request { case grants, hangs }
+    private let lock = NSLock()
+    private var current: [PluginPermission: PluginPermissionStatus]
+    private let behaviour: Request
+    private let order: CallOrder?
+
+    init(speech: PluginPermissionStatus, request: Request = .grants, order: CallOrder? = nil) {
+        current = [.speechRecognition: speech]
+        behaviour = request
+        self.order = order
+    }
+
+    func status(_ permission: PluginPermission) async throws -> PluginPermissionStatus {
+        lock.withLock { current[permission] ?? .granted }
+    }
+
+    func request(_ permission: PluginPermission) async throws -> PluginPermissionStatus {
+        order?.note("request-\(permission.rawValue)")
+        switch behaviour {
+        case .grants:
+            lock.withLock { current[permission] = .granted }
+            return .granted
+        case .hangs:
+            await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in }
+            return .notAsked
+        }
+    }
 }
 
 @Suite("MeetingRecorder", .serialized)
@@ -109,6 +155,63 @@ struct MeetingRecorderTests {
         #expect(request.microphoneDevice == nil)
         #expect(recorder.isRecording(dir: dir) && recorder.isRecording(dir: nil))
         #expect(recorder.active?.app == "Zoom" && recorder.active?.bundleId == "us.zoom.xos")
+        await recorder.stop()
+    }
+
+    // MARK: Speech recognition is asked before capture
+
+    @Test("speech recognition not yet asked is requested first, so the question is answered before capture starts")
+    func asksSpeechBeforeCapture() async throws {
+        let order = CallOrder()
+        let work42 = FakeWork42()
+        work42.order = order
+        let permissions = FakePermissions(speech: .notAsked, order: order)
+        let recorder = recorder(folder())
+        guard case .started = await recorder.start(services: work42.services(permissions: permissions), app: "Zoom", bundleId: "") else {
+            Issue.record("did not start")
+            return
+        }
+        #expect(order.calls == ["request-speech-recognition", "startRecording"])
+        await recorder.stop()
+    }
+
+    @Test("speech recognition already granted is not asked again")
+    func grantedSpeechIsNotAsked() async throws {
+        let order = CallOrder()
+        let work42 = FakeWork42()
+        work42.order = order
+        let recorder = recorder(folder())
+        _ = await recorder.start(services: work42.services(permissions: FakePermissions(speech: .granted, order: order)), app: "Zoom", bundleId: "")
+        #expect(order.calls == ["startRecording"])
+        await recorder.stop()
+    }
+
+    @Test("speech recognition refused does not stop the recording")
+    func deniedSpeechStillRecords() async throws {
+        let order = CallOrder()
+        let work42 = FakeWork42()
+        work42.order = order
+        let recorder = recorder(folder())
+        let outcome = await recorder.start(services: work42.services(permissions: FakePermissions(speech: .denied, order: order)),
+                                           app: "Zoom", bundleId: "")
+        guard case .started = outcome else { Issue.record("a refused speech permission stopped the recording: \(outcome)"); return }
+        #expect(order.calls == ["startRecording"], "nobody is asked again for what was refused")
+        await recorder.stop()
+    }
+
+    @Test("a speech question nobody answers delays the recording by the bound, then it starts anyway")
+    func unansweredSpeechQuestionDoesNotBlockRecording() async throws {
+        let order = CallOrder()
+        let work42 = FakeWork42()
+        work42.order = order
+        let recorder = recorder(folder())
+        recorder.speechPreflightTimeout = .milliseconds(150)
+        let started = ContinuousClock.now
+        let outcome = await recorder.start(services: work42.services(permissions: FakePermissions(speech: .notAsked, request: .hangs, order: order)),
+                                           app: "Zoom", bundleId: "")
+        guard case .started = outcome else { Issue.record("a hung speech question blocked the recording: \(outcome)"); return }
+        #expect(ContinuousClock.now - started < .seconds(10))
+        #expect(order.calls == ["request-speech-recognition", "startRecording"])
         await recorder.stop()
     }
 

@@ -31,23 +31,29 @@ struct RecorderServices {
     let speech: any WidgetSpeechService
     /// Where the recording is owned: a tile's recording ends when the tile leaves the screen.
     let ownedByAgent: Bool
+    /// Where the permission statuses are read and asked for before capture. nil skips the preflight.
+    let permissions: (any WidgetPermissionService)?
 
     @MainActor init(background: WidgetBackgroundServices) {
         audio = background.audio
         speech = background.speech
+        permissions = background.permissions
         ownedByAgent = true
     }
 
     @MainActor init(session: SessionServices) {
         audio = session.audio
         speech = session.speech
+        permissions = session.permissions
         ownedByAgent = false
     }
 
-    init(audio: any WidgetAudioService, speech: any WidgetSpeechService, ownedByAgent: Bool = true) {
+    init(audio: any WidgetAudioService, speech: any WidgetSpeechService, ownedByAgent: Bool = true,
+         permissions: (any WidgetPermissionService)? = nil) {
         self.audio = audio
         self.speech = speech
         self.ownedByAgent = ownedByAgent
+        self.permissions = permissions
     }
 }
 
@@ -89,6 +95,10 @@ final class MeetingRecorder {
 
     /// How long `stop` waits for the transcript to finish its last words.
     var transcriptGrace: Duration = .seconds(6)
+
+    /// The longest `start` waits for the speech-recognition question before it records anyway. Work42 gives up on an unanswered
+    /// question after 120 s, so waiting longer would only be waiting for nothing.
+    var speechPreflightTimeout: Duration = .seconds(120)
 
     init(folder: URL = RealHome.meet42Folder, requestFolder: String = "~/.work42/meet42") {
         self.folder = folder
@@ -167,6 +177,32 @@ final class MeetingRecorder {
 
     // MARK: Start
 
+    /// Asks for speech recognition before capture, while the person is looking at the Record press. Work42 asks for the microphone
+    /// and system audio inside `startRecording`; a speech question asked only after capture began (by the transcript) is
+    /// easily missed, and then the recording has no transcript and no error. Never fails or holds the start for long: a refused,
+    /// failed or unanswered question is traced and the recording goes ahead (the transcript reports its own error).
+    private func preflightSpeech(_ permissions: (any WidgetPermissionService)?, recordingId: String) async {
+        guard let permissions else { return }
+        var statuses: [PluginPermission: PluginPermissionStatus] = [:]
+        var fields: [String: Any] = ["recordingId": recordingId]
+        for info in PermissionInfo.all {
+            let status = try? await permissions.status(info.permission)
+            statuses[info.permission] = status
+            fields[info.permission.rawValue] = status.map { String(describing: $0) } ?? "unreadable"
+        }
+        Meet42Trace.log("record", "preflight-status", fields)
+        guard statuses[.speechRecognition] == .notAsked else { return }
+        Meet42Trace.log("record", "preflight-speech-request", ["recordingId": recordingId])
+        switch await boundedCall(timeout: speechPreflightTimeout, { try await permissions.request(.speechRecognition) }) {
+        case .value(let status):
+            Meet42Trace.log("record", "preflight-speech-answered", ["recordingId": recordingId, "status": String(describing: status)])
+        case .failed(let error):
+            Meet42Trace.log("record", "preflight-speech-failed", ["recordingId": recordingId, "error": String(describing: error)])
+        case .timedOut:
+            Meet42Trace.log("record", "preflight-speech-timeout", ["recordingId": recordingId])
+        }
+    }
+
     /// Starts capturing both sides of a meeting and the transcript. The slot is taken only once capture has really started.
     func start(services: RecorderServices, app: String, bundleId: String, now: Date = Date()) async -> MeetingRecordStart {
         if let active {
@@ -188,8 +224,10 @@ final class MeetingRecorder {
             "recordingId": recordingId, "app": app, "agent": services.ownedByAgent, "sources": "microphone,systemAudio",
             "micDevice": request.microphoneDevice ?? "default", "permissions": "asked-by-host",
         ])
+        await preflightSpeech(services.permissions, recordingId: recordingId)
         let recording: AudioRecording
         do {
+            Meet42Trace.log("record", "start-recording-call", ["recordingId": recordingId])
             recording = try await services.audio.startRecording(request)
         } catch {
             active = nil
