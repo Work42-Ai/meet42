@@ -234,6 +234,7 @@ private struct PermissionsHeader: View {
                 }
             ])
         }
+        .headerRoot()
     }
 }
 
