@@ -27,7 +27,7 @@ macOS asks only once per permission, so a denied one is switched on in System Se
 **System audio** is macOS's "System Audio Recording Only" permission. Nothing records the screen.
 
 The tile re-checks every few seconds while it is on screen (the extension is never told when Work42 comes back to the
-front), and when **Check again** is pressed, so a switch flipped in System Settings shows up on its own.
+front), so a switch flipped in System Settings shows up on its own.
 
 Under the rows the tile says which `meet42` command line is installed, or that it is not. The command line is still what
 agents read the calendar and the recordings with (`meet42 list`, `meet42 transcript`, …). If it is missing, ask the agent in any
