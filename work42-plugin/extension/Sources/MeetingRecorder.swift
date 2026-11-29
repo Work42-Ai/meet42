@@ -100,9 +100,13 @@ final class MeetingRecorder {
     /// question after 120 s, so waiting longer would only be waiting for nothing.
     var speechPreflightTimeout: Duration = .seconds(120)
 
-    init(folder: URL = RealHome.meet42Folder, requestFolder: String = "~/.work42/meet42") {
+    /// Where the chosen microphone is read from.
+    private let store: PluginStore
+
+    init(folder: URL = RealHome.meet42Folder, requestFolder: String = "~/.work42/meet42", store: PluginStore? = nil) {
         self.folder = folder
         self.requestFolder = requestFolder
+        self.store = store ?? (folder == RealHome.meet42Folder ? PluginStore.shared : PluginStore(folder: folder))
     }
 
     /// Segments seen so far, by source. Counts only: the text is never kept here or traced.
@@ -217,7 +221,7 @@ final class MeetingRecorder {
 
         let request = AudioRecordingRequest(
             sources: [.microphone, .systemAudio], directory: "\(requestFolder)/recordings/\(recordingId)",
-            microphoneDevice: Self.selectedMicrophone(in: folder))
+            microphoneDevice: store.selectedMicrophone())
         // The microphone and system-audio permissions are asked by Work42 inside `startRecording`; the extension sees only the
         // outcome, so that is what is traced (`permission-granted` / `permission-denied` below).
         Meet42Trace.log("record", "start-begin", [
@@ -349,14 +353,6 @@ final class MeetingRecorder {
     }
 
     // MARK: Helpers
-
-    /// The microphone the person chose in the tile's picker (`meet42 mics select`), or nil for the system default.
-    static func selectedMicrophone(in folder: URL) -> String? {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent("mic-input-device.json")),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let uid = object["uid"] as? String, !uid.isEmpty else { return nil }
-        return uid
-    }
 
     /// Maps a failed start to the reasons the tile knows.
     static func failure(for error: any Error) -> (reason: String, message: String) {

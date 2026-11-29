@@ -22,8 +22,8 @@
 // Stable `meeting/*` metadata is read through `services.storage`; writes to
 // that cross-widget namespace use the `storage_set` tool (`services.tools`).
 // Manual Record/Stop share the same capture primitive as Calendar: `MeetingRecorder.shared.start` / `stop`.
-// What still shells the `meet42` CLI here: the call-app watch (`meet42 watch`) and the microphone list and choice
-// (`meet42 mics`).
+// The widget runs no commands: the call-app watch is Work42's microphone activity stream (`CallActivity.swift`) and the
+// microphone list is its input device list (`MicrophoneList.swift`), the choice kept in `PluginStore`.
 
 #if canImport(AppKit)
 import AppKit
@@ -301,12 +301,6 @@ func isoNow() -> String {
     return f.string(from: Date())
 }
 
-/// POSIX single-quote shell escaping — mirrors the calendar widget's
-/// `calShellQuote` (duplicated per widget — no shared target).
-private func recordingShellQuote(_ value: String) -> String {
-    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-}
-
 /// Shared formatters: allocating two `ISO8601DateFormatter`s per call was a per-row cost on every
 /// body pass. `ISO8601DateFormatter` is thread-safe for formatting once configured.
 private enum ISO8601Parsing {
@@ -412,6 +406,8 @@ private final class RecordingMeetingModel {
     var scheduledStart: Date?
     var scheduledEnd: Date?
     var promptStartedAt: Date?
+    /// Why the call watch is off right now, nil while it runs.
+    private(set) var watchIssue: HostServiceIssue?
 
     @ObservationIgnored private var services: WidgetBackgroundServices?
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
@@ -544,17 +540,14 @@ private final class RecordingMeetingModel {
         stopWatch()
         watchedBundleId = bundleId
         watchTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.runWatchOnce(bundleId: bundleId)
-                guard !Task.isCancelled else { return }
-                try? await Task.sleep(for: .seconds(2))
-            }
+            await self?.runWatch(bundleId: bundleId)
         }
     }
 
     private func stopWatch() {
         watchTask?.cancel(); watchTask = nil
         watchedBundleId = nil
+        watchIssue = nil
     }
 
     private func startHeartbeatIfNeeded() {
@@ -574,23 +567,30 @@ private final class RecordingMeetingModel {
         heartbeatTask = nil
     }
 
-    /// `meet42 watch` for this meeting's app, run by Work42; its end (the command exited) lets the outer task start it again.
-    private func runWatchOnce(bundleId: String) async {
-        guard let shell = services?.shell else { return }
-        await streamMeet42Lines("meet42 watch --bundle-id \(recordingShellQuote(bundleId)) --json", shell: shell) { [weak self] line in
-            await self?.handleWatchLine(line)
+    /// Work42's microphone activity for this meeting's app (the id and its helpers). When the stream ends the watch starts again by
+    /// itself (`watchCalls`); `watchIssue` says why it was off meanwhile.
+    private func runWatch(bundleId: String) async {
+        guard let services else { return }
+        await watchCalls(
+            service: services.microphoneActivity, scope: bundleId,
+            permissionGranted: { (try? await services.permissions.status(.microphone)) == .granted },
+            onStarted: { [weak self] in self?.watchIssue = nil },
+            onEdge: { [weak self] edge in self?.handleCallEdge(edge) },
+            onEnded: { [weak self] end in self?.watchEnded(end) })
+    }
+
+    func handleCallEdge(_ edge: CallEdge) {
+        switch edge {
+        case .opened: micOpened()
+        case .closed: micClosed()
         }
     }
 
-    private func handleWatchLine(_ line: String) async {
-        guard let data = line.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let event = object["event"] as? String else { return }
-        switch event {
-        case "call-open": micOpened()
-        case "call-close": micClosed()
-        default: break
-        }
+    /// The stream is gone, so whether the call is still open is not known: nothing is concluded from it (no end prompt), and the
+    /// header says call detection is off.
+    private func watchEnded(_ end: CallWatchEnd) {
+        watchIssue = end.issue
+        Meet42Trace.log("recording", "watch-ended", ["sessionId": sessionId, "issue": end.issue.traceName])
     }
 
     private func micOpened() {
@@ -733,6 +733,10 @@ private final class RecordingMeetingAgent: WidgetBackgroundAgent {
             if needsSetup {
                 labels.append(WidgetHeaderLabel(text: "meet42 needs setup", systemIcon: "wrench.and.screwdriver", tint: .warning, url: permissionsLink))
             }
+            // The microphone label already says what a refused permission needs; a watch that is off for another reason says so.
+            if let issue = model?.watchIssue, !(needsSetup && issue.needsPermission) {
+                labels.append(WidgetHeaderLabel(text: issue.shortLabel, systemIcon: "mic.slash", tint: .warning, url: permissionsLink))
+            }
             if labels != headerLabels { headerLabels = labels }
             try? await Task.sleep(for: .seconds(5))
         }
@@ -744,74 +748,6 @@ private final class RecordingMeetingAgent: WidgetBackgroundAgent {
             guard let status = try? await services.permissions.status(permission), status == .granted else { return true }
         }
         return false
-    }
-}
-
-// MARK: - Microphone list cache
-
-/// The host draws the action-area mic menu once and reads its options at that moment, so a list that arrives a
-/// moment later (it comes from the `meet42 mics` CLI) would never show. The widget therefore keeps the last
-/// device list on disk and the menu reads it synchronously, together with the saved selection, every time it is
-/// asked. The CLI call only refreshes the file.
-private enum MicCache {
-    private static var directory: URL { RealHome.meet42Folder }
-
-    static func write(_ rows: [[String: Any]]) {
-        let devices = rows.compactMap { row -> [String: String]? in
-            guard let uid = row["uid"] as? String, let name = row["name"] as? String else { return nil }
-            return ["uid": uid, "name": name]
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: devices) else { return }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? data.write(to: directory.appendingPathComponent("mics-cache.json"), options: .atomic)
-    }
-
-    /// The cached devices with the saved selection marked (`mic-input-device.json`, written by `meet42 mics select`).
-    static func options() -> [WidgetIntentMenuOption] {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent("mics-cache.json")),
-              let devices = (try? JSONSerialization.jsonObject(with: data)) as? [[String: String]] else { return [] }
-        let selected: String? = {
-            guard let data = try? Data(contentsOf: directory.appendingPathComponent("mic-input-device.json")),
-                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-            return object["uid"] as? String
-        }()
-        return devices.compactMap { device in
-            guard let uid = device["uid"], let name = device["name"] else { return nil }
-            return WidgetIntentMenuOption(id: uid, title: name, icon: "mic", isSelected: uid == selected)
-        }
-    }
-}
-
-// MARK: - Microphone poll gate
-
-/// When the tile may next run `meet42 mics --json`, and whether a failure is worth a trace line. The poll runs every 2 s; once a
-/// run fails it waits 30 s, and an error identical to the last one is not traced again until a run succeeds.
-struct MicPollGate {
-    static let interval: TimeInterval = 2
-    static let backoffInterval: TimeInterval = 30
-
-    private var nextAttempt = Date.distantPast
-    private var lastError: String?
-    private(set) var consecutiveFailures = 0
-
-    func isDue(now: Date = Date()) -> Bool { now >= nextAttempt }
-
-    /// Returns true when this run ended a streak of failures (so the recovery is worth a line).
-    @discardableResult
-    mutating func succeeded(now: Date = Date()) -> Bool {
-        let recovered = consecutiveFailures > 0
-        consecutiveFailures = 0
-        lastError = nil
-        nextAttempt = now.addingTimeInterval(Self.interval)
-        return recovered
-    }
-
-    /// `shouldLog` is true for an error that differs from the previous failure's.
-    mutating func failed(_ error: String, now: Date = Date()) -> (shouldLog: Bool, retryAfter: TimeInterval) {
-        consecutiveFailures += 1
-        nextAttempt = now.addingTimeInterval(Self.backoffInterval)
-        defer { lastError = error }
-        return (error != lastError, Self.backoffInterval)
     }
 }
 
@@ -843,25 +779,11 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
     /// intent's live mm:ss timer.
     private(set) var recordingStartedAt: Date? = nil
 
-    /// Pre-fetched microphone list for the selectMic menu `options` closure,
-    /// which is synchronous and reads this cached value.
-    private(set) var micOptions: [WidgetIntentMenuOption] = []
+    /// Why the input device list could not be read, nil while it can. The selectMic menu shows it as its last row.
+    private(set) var micIssue: HostServiceIssue?
 
-    /// Id of the placeholder row shown when this Mac has no input device (selecting it does nothing).
-    private static let noMicrophoneID = "meet42.no-microphone"
-
-    /// The last device count written to the trace, so the 2-second poll logs only changes.
+    /// The last device count written to the trace, so only changes are logged.
     @ObservationIgnored private var lastLoggedMicCount = -1
-    @ObservationIgnored private var micPoll = MicPollGate()
-
-    private func micFailed(_ event: String, error: String, extra: [String: Any] = [:]) {
-        let outcome = micPoll.failed(error)
-        guard outcome.shouldLog else { return }
-        var fields = extra
-        fields["error"] = error
-        fields["retryInSeconds"] = Int(MicPollGate.backoffInterval)
-        Meet42Trace.log("recording", event, fields)
-    }
 
     /// Active session services — set in `activate`, cleared in `deactivate`.
     @ObservationIgnored private var services: SessionServices? = nil
@@ -869,8 +791,11 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
     /// True while a Record press is waiting for capture to start (a second press then does nothing).
     @ObservationIgnored private var startingManualRecording = false
 
-    /// Background state-poll task (recording state + mic options).
+    /// Background state-poll task (recording state).
     @ObservationIgnored private var statePollTask: Task<Void, Never>? = nil
+
+    /// Follows Work42's input device list while the widget is active.
+    @ObservationIgnored private var micTask: Task<Void, Never>? = nil
 
     // MARK: - Work42Widget.intents
 
@@ -890,19 +815,18 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
                 placement: [.actionArea],
                 actionAreaStyle: .menu(
                     options: { [weak self] in
-                        // The cache carries the saved selection live; the in-memory list is the fallback.
-                        let cached = MicCache.options()
-                        let options = cached.isEmpty ? (self?.micOptions ?? []) : cached
-                        return options
+                        // The store carries the devices last listed and the saved choice, read each time the menu opens.
+                        let record = PluginStore.shared.microphones()
+                        return MicrophoneList.options(
+                            devices: record.devices, selected: record.selected,
+                            issue: self?.micIssue.map { $0.message(for: "list your microphones") })
                     },
-                    onSelect: { [weak self] uid in
+                    onSelect: { uid in
                         Meet42Trace.log("recording", "mic-selected", ["uid": uid])
-                        guard let self, let svc = self.services, uid != Self.noMicrophoneID else { return }
-                        _ = try? await svc.shell.run(
-                            command: "meet42 mics select \"\(uid)\""
-                        )
-                        // Refresh so the checkmark moves to the new selection.
-                        await self.refreshMicOptions()
+                        guard uid != MicrophoneList.placeholderID else { return }
+                        do { try PluginStore.shared.selectMicrophone(uid) } catch {
+                            Meet42Trace.log("recording", "mic-select-failed", ["error": String(describing: error)])
+                        }
                     }
                 ),
                 perform: {}      // never called — action-area-only intent
@@ -1008,7 +932,6 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
         statePollTask = Task { [weak self] in
             guard let self else { return }
             await self.refreshRecordingState()
-            await self.refreshMicOptions()
             // The background agent is the lifecycle owner. This activation
             // reconciliation is only a fast path for a newly-mounted view.
             if self.isRecordingThisSession,
@@ -1018,19 +941,24 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
             }
             while !Task.isCancelled {
                 await self.refreshRecordingState()
-                await self.refreshMicOptions()
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
+        }
+        micTask?.cancel()
+        micTask = Task { [weak self] in
+            await self?.followMicrophones(services)
         }
     }
 
     func deactivate() {
         statePollTask?.cancel()
         statePollTask = nil
+        micTask?.cancel()
+        micTask = nil
         services = nil
         isRecordingThisSession = false
         recordingStartedAt = nil
-        micOptions = []
+        micIssue = nil
     }
 
     // MARK: - State refresh helpers
@@ -1044,49 +972,26 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
         recordingStartedAt = snapshot.startedAt
     }
 
-    /// Shell `meet42 mics --json` and refresh the cached `micOptions` list. A failure is traced once per distinct error and
-    /// the next attempt waits `MicPollGate.backoffInterval`, so a broken shell does not log (and spawn) every 2 s.
-    private func refreshMicOptions() async {
-        guard let svc = services, micPoll.isDue() else { return }
-        let result: WidgetShellResult
-        do {
-            result = try await svc.shell.run(command: "meet42 mics --json")
-        } catch {
-            micFailed("mics-shell-failed", error: String(describing: error))
-            return
-        }
-        guard result.exitCode == 0 else {
-            micFailed("mics-exit-nonzero", error: "exit \(result.exitCode): \(result.stderr.prefix(200))",
-                      extra: ["exit": String(result.exitCode), "stderr": String(result.stderr.prefix(200))])
-            return
-        }
-        guard let data = result.stdout.data(using: .utf8),
-              let rows = try? JSONSerialization.jsonObject(with: data)
-                  as? [[String: Any]] else {
-            micFailed("mics-unparseable", error: "unparseable output",
-                      extra: ["stdout": String(result.stdout.prefix(200))])
-            return
-        }
-        if micPoll.succeeded() { Meet42Trace.log("recording", "mics-recovered", [:]) }
-        MicCache.write(rows)
-        if rows.count != lastLoggedMicCount {
-            lastLoggedMicCount = rows.count
-            Meet42Trace.log("recording", "mics-loaded", ["count": String(rows.count)])
-        }
-        if rows.isEmpty {
-            micOptions = [WidgetIntentMenuOption(
-                id: Self.noMicrophoneID, title: "No microphone found", icon: "mic.slash", isSelected: false
-            )]
-            return
-        }
-        micOptions = rows.compactMap { row -> WidgetIntentMenuOption? in
-            guard let uid  = row["uid"]  as? String,
-                  let name = row["name"] as? String else { return nil }
-            let isSelected = row["selected"] as? Bool ?? false
-            return WidgetIntentMenuOption(
-                id: uid, title: name, icon: "mic", isSelected: isSelected
-            )
-        }
+    /// Follows Work42's input device list and keeps the store's copy current. A list that cannot be read (permission, an old Work42)
+    /// is traced once and shown as the menu's last row; `followMicrophoneList` opens it again when that can help.
+    private func followMicrophones(_ svc: SessionServices) async {
+        await followMicrophoneList(
+            service: svc.audio,
+            permissionGranted: { (try? await svc.permissions.status(.microphone)) == .granted },
+            onDevices: { [weak self] devices in
+                self?.micIssue = nil
+                do { try PluginStore.shared.cacheMicrophones(MicrophoneList.cached(devices)) } catch {
+                    Meet42Trace.log("recording", "mics-cache-failed", ["error": String(describing: error)])
+                }
+                if devices.count != self?.lastLoggedMicCount {
+                    self?.lastLoggedMicCount = devices.count
+                    Meet42Trace.log("recording", "mics-loaded", ["count": String(devices.count)])
+                }
+            },
+            onEnded: { [weak self] issue in
+                if self?.micIssue != issue { Meet42Trace.log("recording", "mics-unavailable", ["issue": issue.traceName]) }
+                self?.micIssue = issue
+            })
     }
 
     func makeView(services: SessionServices) -> AnyView {

@@ -1748,10 +1748,9 @@ private struct CalendarPreferenceRow: View {
 // independent of any mounted view, so it IS the global pre-session detector —
 // no app bridge needed. It:
 //
-//   (a) Detection — EVENT-DRIVEN, zero polling. Consumes the long-lived
-//       `meet42 watch` child process's line-delimited JSON stdout stream
-//       (CoreAudio property listeners over PER-PROCESS mic INPUT only — never
-//       triggers on audio output). Each `call-open` is handled exactly once
+//   (a) Detection — EVENT-DRIVEN, zero polling. Consumes Work42's microphone
+//       activity stream (`services.microphoneActivity`: per-PROCESS mic INPUT
+//       only — never triggers on audio output; see `CallActivity.swift`). Each call open is handled exactly once
 //       (in-memory `Set<CallId>`, never re-prompts within one call session);
 //       it resolves the current event from `services.calendar` (`NowEvent`), accepts a matching event only when its
 //       effective mode is assisted AND its linked session resolves, then uses
@@ -2083,12 +2082,12 @@ private struct ResolvedAssistedMeeting {
 
 /// Machine-wide lock so only ONE `CalendarDetectionAgent` instance — across
 /// every alive session this widget is active on, and across every app
-/// process — spawns `meet42 watch` and runs the prompt/mint pipeline.
-/// `WidgetBackgroundHost` starts one agent instance per (session × widget);
+/// process — follows the microphone activity stream and runs the prompt/mint
+/// pipeline. `WidgetBackgroundHost` starts one agent instance per (session × widget);
 /// with N alive sessions that's N independent watchers each prompting/minting
-/// for the same mic event (observed live: two simultaneous `meet42 watch`
-/// processes, two `call-open`s and two `prompt-shown`s ~1ms apart for the
-/// SAME Chrome session).
+/// for the same mic event (observed live, back when the watch was a `meet42`
+/// child process: two watchers, two call opens and two `prompt-shown`s ~1ms apart
+/// for the SAME Chrome session).
 ///
 /// Uses an OS-level `flock()` rather than a hand-rolled "read the claim file,
 /// check if the pid is alive, then overwrite it" scheme — that read-then-write
@@ -2114,7 +2113,7 @@ private enum DetectorLock {
     /// own detector), so a "heldFD >= 0 → return true" fast path (as if that
     /// meant "I already hold it") actually told EVERY instance in the
     /// process "you have it" the instant the first one claimed it —
-    /// confirmed live: two `meet42 watch` children spawned from one PID.
+    /// confirmed live: two watch children spawned from one PID.
     /// Once held, every other claim() in this process must get false; only
     /// release() (called by the true owner's stop()) reopens it.
     static func claim() -> Bool {
@@ -2144,8 +2143,8 @@ private enum DetectorLock {
 
 /// The calendar widget's background agent: mic-wake detection + the scheduler
 /// reconciler. One instance per (session × widget) — on Home, that's the single
-/// session-less detector. All side effects go through `services.shell`
-/// (meet42/work42 CLIs), `services.pill`, and `CalendarDetectionState.shared`.
+/// session-less detector. All side effects go through `services.tools`,
+/// `services.pill`, and `CalendarDetectionState.shared`.
 @Observable
 @MainActor
 final class CalendarDetectionAgent: WidgetBackgroundAgent {
@@ -2159,8 +2158,8 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     @ObservationIgnored private var detectedNotificationId: String?
     @ObservationIgnored private var detectorClaimTask: Task<Void, Never>?
     /// True once THIS instance owns the machine-wide detector lock (see
-    /// `DetectorLock`) and is therefore the one spawning `meet42 watch` +
-    /// running the reconciler. WidgetBackgroundHost starts one agent instance
+    /// `DetectorLock`) and is therefore the one following the microphone
+    /// activity + running the reconciler. WidgetBackgroundHost starts one agent instance
     /// per (session × widget) — with N alive sessions that's N instances; only
     /// the lock owner does real work, the rest stay idle and periodically
     /// check whether the owner has died so one of them can take over.
@@ -2171,6 +2170,8 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     /// still-open call as fresh (confirmed acceptable — no cross-restart
     /// persistence needed).
     @ObservationIgnored private var handledCalls: Set<String> = []
+    /// The id given to the call that is open now, so its close can name it.
+    @ObservationIgnored private var activeCallId: String?
     /// Scheduler keys this agent has added, so it can cancel ones that drop out.
     @ObservationIgnored private var scheduledKeys: Set<String> = []
 
@@ -2244,45 +2245,39 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         Meet42Trace.log("import", "legacy", ["links": describe(report.links), "modes": describe(report.modes)])
     }
 
-    // MARK: (a) meet42 watch stream — event-driven, zero polling
+    // MARK: (a) Microphone activity stream — event-driven, zero polling
 
-    /// Keep a long-lived `meet42 watch` child alive for the agent's lifetime,
-    /// respawning (after a brief backoff) if it ever exits unexpectedly.
-    /// Dedup by callId backstops any duplicate re-detection across a respawn.
+    /// Follow Work42's microphone activity for the six call apps for the agent's lifetime (`watchCalls` opens the stream again by
+    /// itself when it ends). Each open gets a call id of its own, so a call is handled exactly once.
     private func spawnWatchLoop(_ s: WidgetBackgroundServices) {
         watchTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.runWatchOnce(s)
-                guard !Task.isCancelled else { return }
-                try? await Task.sleep(for: .seconds(2))
-            }
+            await watchCalls(
+                service: s.microphoneActivity, scope: nil,
+                permissionGranted: { (try? await s.permissions.status(.microphone)) == .granted },
+                onStarted: { [weak self] in self?.headerLabels = [] },
+                onEdge: { [weak self] edge in await self?.handleCallEdge(edge, s) },
+                onEnded: { [weak self] end in await self?.watchEnded(end, s) })
         }
     }
 
-    /// Runs `meet42 watch` through Work42's shell (`shell.start`: it never exits on its own, so the bounded `run` would kill it) and
-    /// reads its line-delimited JSON until it dies, then returns so the caller's loop respawns it.
-    private func runWatchOnce(_ s: WidgetBackgroundServices) async {
-        await streamMeet42Lines("meet42 watch", shell: s.shell) { [weak self] line in
-            await self?.handleWatchLine(line, s)
+    private func handleCallEdge(_ edge: CallEdge, _ s: WidgetBackgroundServices) async {
+        switch edge {
+        case .opened(let call):
+            activeCallId = "\(call.bundleId)-\(Int(Date().timeIntervalSince1970 * 1000))"
+            await onCallOpen(callId: activeCallId ?? call.bundleId, app: call.name, bundleId: call.bundleId, s)
+        case .closed:
+            await onCallClose(callId: activeCallId ?? "unknown", s)
+            activeCallId = nil
         }
     }
 
-    private func handleWatchLine(_ line: String, _ s: WidgetBackgroundServices) async {
-        guard let data = line.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let event = obj["event"] as? String,
-              let callId = obj["callId"] as? String
-        else { return }
-        switch event {
-        case "call-open":
-            let app = obj["app"] as? String ?? "Call"
-            let bundleId = obj["bundleId"] as? String ?? ""
-            await onCallOpen(callId: callId, app: app, bundleId: bundleId, s)
-        case "call-close":
-            await onCallClose(callId: callId, s)
-        default:
-            break
-        }
+    /// The stream is gone, so whether a call is open is not known any more: an undecided prompt is taken down (it was about a call
+    /// that can no longer be followed) and the header says why detection is off.
+    private func watchEnded(_ end: CallWatchEnd, _ s: WidgetBackgroundServices) async {
+        Meet42Trace.log("detect", "watch-ended", ["issue": end.issue.traceName])
+        activeCallId = nil
+        headerLabels = [WidgetHeaderLabel(text: end.issue.shortLabel, systemIcon: "mic.slash", tint: .warning, url: nil)]
+        await onCallClose(callId: "stream-ended", s)
     }
 
     // MARK: (b) Prompt — once per call session, event-driven
