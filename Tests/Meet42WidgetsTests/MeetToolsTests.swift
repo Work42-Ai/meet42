@@ -31,20 +31,9 @@ private nonisolated final class MemoryStorage: WidgetStorageService, @unchecked 
     nonisolated func delete(key: String) async throws {}
 }
 
-private nonisolated final class RecordingShell: WidgetShellService, @unchecked Sendable {
-    private let lock = NSLock()
-    private var ran: [String] = []
-    private let stdout: String
-    private let exitCode: Int32
-
-    init(stdout: String, exitCode: Int32) { self.stdout = stdout; self.exitCode = exitCode }
-
-    var commands: [String] { lock.withLock { ran } }
-
-    nonisolated func run(command: String) async throws -> WidgetShellResult {
-        lock.withLock { ran.append(command) }
-        return WidgetShellResult(stdout: stdout, stderr: "", exitCode: exitCode)
-    }
+/// A plugin store in a folder of its own that nothing else reads (no legacy files there).
+private func tempStore() -> PluginStore {
+    PluginStore(folder: FileManager.default.temporaryDirectory.appendingPathComponent("meet42-test-\(UUID().uuidString)", isDirectory: true))
 }
 
 private extension ISO8601DateFormatter {
@@ -137,21 +126,21 @@ struct MeetToolsTests {
     func loadStates() async {
         let calendar = FakeCalendar([event("e1", daysFromNow: 1, title: "Planning")])
         let storage = MemoryStorage(["meeting/event_id": .string("e1")])
-        if case .loaded(let loaded) = await MeetEventLoader.load(calendar: calendar, storage: storage, now: now) {
+        if case .loaded(let loaded) = await MeetEventLoader.load(calendar: calendar, storage: storage, store: tempStore(), now: now) {
             #expect(loaded.title == "Planning")
         } else {
             Issue.record("the event was not loaded")
         }
-        if case .unlinked = await MeetEventLoader.load(calendar: calendar, storage: MemoryStorage([:]), now: now) {} else {
+        if case .unlinked = await MeetEventLoader.load(calendar: calendar, storage: MemoryStorage([:]), store: tempStore(), now: now) {} else {
             Issue.record("a session with no event_id is unlinked")
         }
-        if case .failed(_, let message) = await MeetEventLoader.load(eventID: "nope", calendar: calendar, now: now) {
+        if case .failed(_, let message) = await MeetEventLoader.load(eventID: "nope", calendar: calendar, store: tempStore(), now: now) {
             #expect(message.contains("no longer"))
         } else {
             Issue.record("a missing event fails")
         }
         calendar.failure = WidgetServiceError.hostLacks("calendar")
-        if case .failed = await MeetEventLoader.load(eventID: "e1", calendar: calendar, now: now) {} else {
+        if case .failed = await MeetEventLoader.load(eventID: "e1", calendar: calendar, store: tempStore(), now: now) {} else {
             Issue.record("a calendar error fails the load")
         }
     }
@@ -200,48 +189,54 @@ struct MeetToolsTests {
         #expect(try await MeetEventLoader.find(eventID: Self.composite, calendar: calendar, now: now)?.title == "Verbatim")
     }
 
-    @Test("a mirror id the calendars do not have falls back to the row meet42 kept, and a missing one still fails")
-    func compositeFallsBackToMirror() async throws {
-        let row = """
-        {"id":"\(Self.composite)","calendarId":"C185CB69","calendarTitle":"Run","source":"google","title":"Run: Long Distance",
-         "status":"confirmed","startsAt":"2026-11-28T22:00:00.000Z","endsAt":"2026-11-28T23:00:00.000Z","allDay":false,
-         "attendees":[],"notesHTML":"<p>easy</p>"}
-        """
+    @Test("a mirror id the calendars do not have fails by name: there is no CLI copy to fall back to")
+    func compositeWithoutEventFails() async {
         let calendar = FakeCalendar([])
-        let shell = RecordingShell(stdout: row, exitCode: 0)
-        let state = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: shell, now: now)
-        if case .loaded(let loaded) = state {
-            #expect(loaded.title == "Run: Long Distance")
-            #expect(loaded.notesHTML == "<p>easy</p>")
-            #expect(loaded.startsAt == Self.occurrence)
-        } else {
-            Issue.record("the mirror row was not used")
-        }
-        #expect(shell.commands == ["meet42 show '\(Self.composite)' --json"])
-
-        let missing = RecordingShell(stdout: "", exitCode: 1)
-        if case .failed(_, let message) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: missing, now: now) {
+        if case .failed(let command, let message) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, store: tempStore(), now: now) {
             #expect(message.contains("no longer"))
+            #expect(command == "calendar event \(Self.composite)")
         } else {
-            Issue.record("an event in neither place must fail")
+            Issue.record("an event in no calendar must fail")
         }
-        // a calendar error also falls back to the row
-        calendar.failure = WidgetServiceError.hostLacks("calendar")
-        if case .loaded = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: shell, now: now) {} else {
-            Issue.record("a calendar error should fall back to the row")
+        calendar.failure = WidgetServiceError.hostLacks("calendar.events(from:to:)")
+        if case .failed(_, let message) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, store: tempStore(), now: now) {
+            #expect(message.contains("calendar.events"))
+        } else {
+            Issue.record("a calendar that cannot be read must fail with its own message")
         }
     }
 
-    @Test("the calendar wins over the mirror when it has the event")
-    func calendarBeatsMirror() async {
-        let shell = RecordingShell(stdout: "", exitCode: 1)
+    @Test("a loaded event carries the session the plugin store recorded for its composite id")
+    func loadedEventHasLinkedSession() async throws {
+        let store = tempStore()
         let calendar = FakeCalendar([occurrenceEvent(Self.hostID, title: "Live")])
-        if case .loaded(let loaded) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, shell: shell, now: now) {
-            #expect(loaded.title == "Live")
+        if case .loaded(let loaded) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, store: store, now: now) {
+            #expect(loaded.sessionId == nil)
         } else {
             Issue.record("not loaded")
         }
-        #expect(shell.commands.isEmpty)
+        try store.linkSession(eventId: Self.composite, sessionId: "S1", sessionDir: "/work/s1")
+        if case .loaded(let loaded) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, store: store, now: now) {
+            #expect(loaded.title == "Live")
+            #expect(loaded.sessionId == "S1")
+        } else {
+            Issue.record("not loaded")
+        }
+        // The plain id the service reports finds the same link: both name the same occurrence.
+        if case .loaded(let loaded) = await MeetEventLoader.load(eventID: Self.hostID, calendar: calendar, store: store, now: now) {
+            #expect(loaded.sessionId == "S1")
+        } else {
+            Issue.record("the plain id did not load")
+        }
+    }
+
+    @Test("a join link is found in the url, the location or the notes, provider patterns first")
+    func meetingURLExtraction() {
+        #expect(MeetingURL.extract(url: nil, location: "Room 4 https://meet.google.com/abc-defg-hij", notes: nil) == "https://meet.google.com/abc-defg-hij")
+        #expect(MeetingURL.extract(url: "https://example.com/x", location: nil, notes: "join https://acme.zoom.us/j/123?pwd=a now")
+                == "https://acme.zoom.us/j/123?pwd=a")
+        #expect(MeetingURL.extract(url: "https://example.com/x", location: nil, notes: nil) == "https://example.com/x")
+        #expect(MeetingURL.extract(url: nil, location: "Room 4", notes: "no link") == nil)
     }
 
     // MARK: declarations

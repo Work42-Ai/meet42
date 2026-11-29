@@ -13,7 +13,7 @@
 //   • Day / Week / Agenda calendar-event rendering is ported faithfully.
 //   • The per-calendar assist-mode picker (settings popover) and the per-event
 //     "Enable AI assistance" picker (event popover) are kept — they are the
-//     calendar's mode surface, backed by `meet42 modes get/set`.
+//     calendar's mode surface, backed by the plugin's own store (`PluginStore`).
 //   • DROPPED: all AI-schedule UI/code (the "+ New schedule" sheet, the AI
 //     Scheduler toggle, AISchedulesView, the AIPopover, AI-fire pills, the
 //     All/My/AI display filter, AI-schedule session handoff). DROPPED too: the
@@ -40,17 +40,16 @@ import Work42PluginKit
 
 /// Per-calendar / per-event assistance level. Raw values match meet42's
 /// `modes` vocabulary exactly (`view_only` / `assisted` / `ai_scheduled`).
-enum CalMode: String, Codable, Sendable, Equatable, CaseIterable {
+nonisolated enum CalMode: String, Codable, Sendable, Equatable, CaseIterable {
     case viewOnly = "view_only"
     case assisted = "assisted"
     case aiScheduled = "ai_scheduled"
 }
 
-// MARK: - CalEvent (local mirror of `meet42 list --json`)
+// MARK: - CalEvent (an event as the calendar draws it)
 
-/// Local mirror of `Meet42Kit.CalendarEvent.Item`. Only the fields the calendar
-/// renders are declared; `JSONDecoder` ignores the rest. Property names +
-/// raw-value enum cases match the CLI's default JSON encoding, `.iso8601` dates.
+/// One event in the shape the calendar renders, built from `services.calendar` (`init(calendar:link:)`). Its `id` is the composite
+/// id meet42 has always filed sessions and modes under (`MeetEventKey`), not the service's plain one.
 struct CalEvent: Codable, Identifiable, Equatable {
 
     enum Source: String, Codable, Equatable {
@@ -89,28 +88,34 @@ struct CalEvent: Codable, Identifiable, Equatable {
     let sessionId: String?
 }
 
-// MARK: - modes get --json payload
-
-/// Mirror of `meet42 modes get --json` →
-/// `{"calendars":{id:mode},"events":{id:mode},"calendarTypes":{id:typeId},"eventTypes":{id:typeId}}`.
-/// The two type maps are missing from an older CLI's answer and decode as empty.
-private struct ModesPayload: Codable {
-    let calendars: [String: CalMode]
-    let events: [String: CalMode]
-    let calendarTypes: [String: String]
-    let eventTypes: [String: String]
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        calendars = try container.decode([String: CalMode].self, forKey: .calendars)
-        events = try container.decode([String: CalMode].self, forKey: .events)
-        calendarTypes = try container.decodeIfPresent([String: String].self, forKey: .calendarTypes) ?? [:]
-        eventTypes = try container.decodeIfPresent([String: String].self, forKey: .eventTypes) ?? [:]
-    }
-
-    /// The session type an event starts: its override, else its calendar's default, else `event`.
-    func effectiveType(eventId: String, calendarId: String) -> String {
-        eventTypes[eventId] ?? calendarTypes[calendarId] ?? "event"
+extension CalEvent {
+    /// The event as `services.calendar` reports it, with the session this plugin recorded for it (`link`, from `PluginStore`).
+    init(calendar event: CalendarEvent, link: SessionLink?) {
+        id = MeetEventKey.composite(for: event)
+        calendarId = event.calendarId ?? ""
+        calendarTitle = event.calendar
+        source = Source(rawValue: event.source ?? "") ?? .other
+        title = event.title.isEmpty ? "(Untitled)" : event.title
+        notes = event.notes
+        location = event.location
+        startsAt = event.start
+        endsAt = event.end
+        allDay = event.isAllDay
+        organizer = event.organizer
+        if let details = event.attendeeDetails {
+            attendees = details.map {
+                Attendee(name: $0.name, email: $0.email, status: AttendeeStatus(rawValue: $0.status) ?? .unknown,
+                         isOrganizer: $0.isOrganizer, isCurrentUser: $0.isCurrentUser)
+            }
+        } else {
+            attendees = event.attendees.map {
+                Attendee(name: $0, email: $0.contains("@") ? $0 : nil, status: .unknown, isOrganizer: false, isCurrentUser: false)
+            }
+        }
+        status = Status(rawValue: event.status ?? "") ?? .none
+        url = event.url
+        meetingURL = MeetingURL.extract(url: event.url, location: event.location, notes: event.notes)
+        sessionId = link?.sessionId.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -120,23 +125,19 @@ struct CalTypeChoice: Identifiable, Equatable, Decodable {
     let name: String
 }
 
-/// Shell-quote a single argument (single-quote wrap, escape embedded quotes).
-func calShellQuote(_ s: String) -> String {
-    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-}
+// MARK: - CLICalendarStore (the name is historic: it no longer runs the CLI)
 
-// MARK: - CLICalendarStore (shared shape; duplicated per widget — no shared target)
-
-/// Reproduces the subset of MeetingsStore's published surface the calendar-only
-/// views read, sourced by shelling meet42 via `services.shell`. There is no
-/// `meet42 status` verb, so the sync-status / access-state header chip is
-/// dropped entirely (out of scope).
+/// The subset of MeetingsStore's published surface the calendar-only views read. Events come from `services.calendar`; modes,
+/// session types and session links from `PluginStore`. The sync-status / access-state header chip is dropped (out of scope).
 @Observable
 @MainActor
 final class CLICalendarStore {
 
     /// Events in the active window, sorted by `startsAt`.
     var events: [CalEvent] = []
+    /// Why the events could not be read (the calendar service is missing, or Calendar access is not granted), named for the
+    /// person; nil while they can.
+    var calendarError: String?
     /// Per-calendar assistance preferences, keyed by `calendarId`.
     var calendarModes: [String: CalMode] = [:]
     /// Per-event overrides, keyed by `eventId`. Beats the calendar default.
@@ -268,9 +269,9 @@ final class CLICalendarStore {
     @ObservationIgnored private let services: SessionServices
     @ObservationIgnored private var timer: Timer?
 
-    /// One event in full, for the event popup: from the calendars, else the row meet42 kept (`meet42 show <id> --json`).
+    /// One event in full, for the event popup: from the calendars (`services.calendar`), with the session recorded for it.
     func loadMeetEvent(_ id: String) async -> MeetEventState {
-        await MeetEventLoader.load(eventID: id, calendar: services.calendar, shell: services.shell)
+        await MeetEventLoader.load(eventID: id, calendar: services.calendar, store: plugin)
     }
 
     /// Creates the event's session in the foreground through the app's global `session.open` intent, so Work42
@@ -291,8 +292,12 @@ final class CLICalendarStore {
             arguments: ["key": .string("mtg:\(eventId)")], session: nil)
     }
 
-    init(services: SessionServices) {
+    @ObservationIgnored private let plugin: PluginStore
+    @ObservationIgnored private var changesTask: Task<Void, Never>?
+
+    init(services: SessionServices, plugin: PluginStore = .shared) {
         self.services = services
+        self.plugin = plugin
     }
 
     // MARK: Window
@@ -362,22 +367,17 @@ final class CLICalendarStore {
         Task { await refresh() }
     }
 
-    // MARK: Refresh (the CLI runs only when the calendar store changed)
+    // MARK: Refresh (when the calendars or the plugin store change)
 
-    /// The files `meet42 list` and `meet42 modes get` read. Their size and modification time
-    /// are checked every 2 s; the CLI runs only when one moved, or once a minute regardless.
-    /// Running both commands every 2 s launched a process about once a second, each one
-    /// opening the calendar database (WOR-420).
-    private static let watchedPaths: [String] = {
-        let dir = RealHome.meet42Folder.path
-        return ["calendar.db", "calendar.db-wal", "modes.json"].map { (dir as NSString).appendingPathComponent($0) }
-    }()
+    /// The plugin store's files: their size and modification time are checked every 2 s (a link or mode written by the hook or by
+    /// another instance), and the calendars announce their own changes (`services.calendar.changes()`). Everything is read again
+    /// when one moved, or once a minute regardless.
     private static let fallbackInterval: TimeInterval = 60
     @ObservationIgnored private var lastSignature = ""
     @ObservationIgnored private var lastRefresh = Date.distantPast
 
-    private static func storeSignature() -> String {
-        watchedPaths.map { path in
+    private func storeSignature() -> String {
+        plugin.watchedPaths.map { path in
             let attrs = try? FileManager.default.attributesOfItem(atPath: path)
             let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
@@ -386,7 +386,7 @@ final class CLICalendarStore {
     }
 
     private func refreshIfStoreChanged() async {
-        let signature = Self.storeSignature()
+        let signature = storeSignature()
         guard signature != lastSignature || Date().timeIntervalSince(lastRefresh) >= Self.fallbackInterval else { return }
         await refresh()
     }
@@ -397,38 +397,44 @@ final class CLICalendarStore {
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refreshIfStoreChanged() }
         }
+        // The stream ends at once while Calendar access is not granted; the one-minute refresh then picks the events up.
+        let calendar = services.calendar
+        changesTask = Task { [weak self] in
+            for await _ in calendar.changes() {
+                if Task.isCancelled { return }
+                await self?.refresh()
+            }
+        }
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        changesTask?.cancel()
+        changesTask = nil
     }
 
     func refresh() async {
         // Taken before the reads, so a change landing while they run is picked up next tick.
-        lastSignature = Self.storeSignature()
+        lastSignature = storeSignature()
         lastRefresh = Date()
         await adoptSharedView()
         let (from, to) = window
-        let iso = ISO8601DateFormatter()
-        let listCmd = "meet42 list --from \(calShellQuote(iso.string(from: from)))"
-            + " --to \(calShellQuote(iso.string(from: to))) --json"
-        if let r = try? await services.shell.run(command: listCmd), r.exitCode == 0,
-           let data = r.stdout.data(using: .utf8) {
-            let dec = JSONDecoder()
-            dec.dateDecodingStrategy = .iso8601
-            if let items = try? dec.decode([CalEvent].self, from: data) {
-                events = items.sorted { $0.startsAt < $1.startsAt }
-            }
+        do {
+            let found = try await services.calendar.events(from: from, to: to)
+            let links = plugin.allLinks()
+            events = found.map { CalEvent(calendar: $0, link: links[MeetEventKey.composite(for: $0)]) }
+                .sorted { $0.startsAt < $1.startsAt }
+            calendarError = nil
+        } catch {
+            // Keep what was drawn; say why it is not current. A missing service or access is a named error, never a crash.
+            calendarError = MeetEventLoader.describe(error, fallback: "Couldn\u{2019}t read your calendar.")
         }
-        if let r = try? await services.shell.run(command: "meet42 modes get --json"),
-           r.exitCode == 0, let data = r.stdout.data(using: .utf8),
-           let payload = try? JSONDecoder().decode(ModesPayload.self, from: data) {
-            calendarModes = payload.calendars
-            eventModes = payload.events
-            calendarTypes = payload.calendarTypes
-            eventTypes = payload.eventTypes
-        }
+        let modes = plugin.modes()
+        calendarModes = modes.calendars
+        eventModes = modes.events
+        calendarTypes = modes.calendarTypes
+        eventTypes = modes.eventTypes
         await loadSessionTypes()
     }
 
@@ -453,19 +459,23 @@ final class CLICalendarStore {
     /// Set a calendar's session type; nil goes back to `event`.
     func setCalendarType(_ id: String, _ typeId: String?) {
         calendarTypes[id] = typeId  // optimistic
-        let cmd = "meet42 modes set-type calendar \(calShellQuote(id)) \(calShellQuote(typeId ?? "default"))"
-        Task {
-            _ = try? await services.shell.run(command: cmd)
-            await refresh()
-        }
+        persist("calendar session type") { try $0.setCalendarType(typeId, for: id) }
     }
 
     /// Set one event's session type; nil follows its calendar.
     func setEventType(_ id: String, _ typeId: String?) {
         eventTypes[id] = typeId  // optimistic
-        let cmd = "meet42 modes set-type event \(calShellQuote(id)) \(calShellQuote(typeId ?? "default"))"
+        persist("event session type") { try $0.setEventType(typeId, for: id) }
+    }
+
+    /// Writes a change to the plugin store, then reads everything again; a failed write is traced and the refresh puts back
+    /// what is really stored.
+    private func persist(_ what: String, _ write: @escaping (PluginStore) throws -> Void) {
+        let plugin = plugin
         Task {
-            _ = try? await services.shell.run(command: cmd)
+            do { try write(plugin) } catch {
+                Meet42Trace.log("calendar", "store-write-failed", ["what": what, "error": String(describing: error)])
+            }
             await refresh()
         }
     }
@@ -482,20 +492,12 @@ final class CLICalendarStore {
 
     func setCalendarMode(_ id: String, _ m: CalMode) {
         calendarModes[id] = m  // optimistic
-        let cmd = "meet42 modes set calendar \(calShellQuote(id)) \(m.rawValue)"
-        Task {
-            _ = try? await services.shell.run(command: cmd)
-            await refresh()
-        }
+        persist("calendar mode") { try $0.setCalendarMode(m, for: id) }
     }
 
     func setEventMode(_ id: String, _ m: CalMode) {
         eventModes[id] = m  // optimistic
-        let cmd = "meet42 modes set event \(calShellQuote(id)) \(m.rawValue)"
-        Task {
-            _ = try? await services.shell.run(command: cmd)
-            await refresh()
-        }
+        persist("event mode") { try $0.setEventMode(m, for: id) }
     }
 
     // MARK: Grouping / derived
@@ -1255,7 +1257,7 @@ extension EnvironmentValues {
 }
 
 /// The event popup: the Event details look, a body that scrolls vertically only, and a pinned button row
-/// (Join meeting + one AI control). Loads the full event through `meet42 show`; until it arrives it draws the
+/// (Join meeting + one AI control). Loads the full event through `services.calendar`; until it arrives it draws the
 /// event already in the calendar view.
 struct EventDetailPopover: View {
     let item: CalEvent
@@ -1590,7 +1592,7 @@ struct EventDetailPopover: View {
     }
 }
 
-/// Notes helpers for the popup: plain text before `meet42 show` answers, and Google's divider removal.
+/// Notes helpers for the popup: plain text before the calendar service answers, and Google's divider removal.
 enum CalNotes {
 
     /// Escaped HTML for plain-text notes (used until the sanitised `notesHTML` arrives).
@@ -1751,7 +1753,7 @@ private struct CalendarPreferenceRow: View {
 //       (CoreAudio property listeners over PER-PROCESS mic INPUT only — never
 //       triggers on audio output). Each `call-open` is handled exactly once
 //       (in-memory `Set<CallId>`, never re-prompts within one call session);
-//       it shells `meet42 now --json`, accepts a matching event only when its
+//       it resolves the current event from `services.calendar` (`NowEvent`), accepts a matching event only when its
 //       effective mode is assisted AND its linked session resolves, then uses
 //       that session's authoritative name. Every other call is ad-hoc: it
 //       borrows no title, schedule, or event id from a nearby event and chooses
@@ -1777,8 +1779,8 @@ private struct CalendarPreferenceRow: View {
 //       `call-close` just cancels an undecided Detected prompt; this agent no
 //       longer has active-meeting stop ownership; Recording takes over after
 //       the one-way handoff.
-//   (c) Reconciler — every ~30s reads assisted events (`meet42 modes get --json`
-//       + `meet42 list --json`) and syncs them into work42's generic scheduler
+//   (c) Reconciler — every ~30s reads assisted events (`PluginStore` modes and links
+//       + `services.calendar`, see `PrepReconciler`) and syncs them into work42's generic scheduler
 //       (`schedule_add/schedule_cancel --key mtg:<id>`) at T-15min. Unchanged by
 //       the detection rework.
 //
@@ -2053,20 +2055,11 @@ struct SettingUpPillView: View {
     }
 }
 
-// MARK: - meet42 now --json payload
+// MARK: - The meeting a call belongs to
 
-/// Decode target for `meet42 now --json` — a single `CalendarEvent.Item` (or the
-/// literal `null`). Only the fields the detection flow needs; `sessionId` is the
-/// id of a session already minted for this event (nil → NO/record-to-create path).
-private struct DetectedEventPayload: Decodable {
-    let id: String
-    let calendarId: String
-    let title: String
-    let startsAt: Date
-    let endsAt: Date
-    let source: String?
-    let sessionId: String?
-}
+/// The current or imminent event (`NowEvent.resolve`). Only the fields the detection flow needs; `sessionId` is the id of a session
+/// already minted for this event (nil → NO/record-to-create path).
+private typealias DetectedEventPayload = NowEvent
 
 private struct SessionIdentityPayload: Decodable {
     let id: String
@@ -2161,10 +2154,6 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     @ObservationIgnored private var services: WidgetBackgroundServices?
     @ObservationIgnored private var watchTask: Task<Void, Never>?
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
-    @ObservationIgnored private var syncTask: Task<Void, Never>?
-    @ObservationIgnored private var syncChangesTask: Task<Void, Never>?
-    @ObservationIgnored private var syncRunning = false
-    @ObservationIgnored private var syncAgain = false
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
     /// The "Meeting detected" notification on the pill, while one is showing (`notification_post` / `notification_dismiss`).
     @ObservationIgnored private var detectedNotificationId: String?
@@ -2190,6 +2179,7 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     func start(services s: WidgetBackgroundServices) {
         services = s
         Task { await Meet42Trace.configure(storage: s.storage) }
+        Self.importLegacyData()
         ownsDetectorLock = DetectorLock.claim()
         if ownsDetectorLock {
             beginWatching(s)
@@ -2215,8 +2205,6 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     func stop() {
         watchTask?.cancel(); watchTask = nil
         reconcileTask?.cancel(); reconcileTask = nil
-        syncTask?.cancel(); syncTask = nil
-        syncChangesTask?.cancel(); syncChangesTask = nil
         countdownTask?.cancel(); countdownTask = nil
         detectorClaimTask?.cancel(); detectorClaimTask = nil
         if ownsDetectorLock {
@@ -2231,7 +2219,6 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     /// `ownsDetectorLock` is true (initial start, or a later takeover).
     private func beginWatching(_ s: WidgetBackgroundServices) {
         spawnWatchLoop(s)
-        beginCalendarSync(s)
         reconcileTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.reconcileCycle(s)
@@ -2240,87 +2227,21 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         }
     }
 
-    // MARK: Calendar sync (background)
+    // MARK: Legacy data (one-time import)
 
-    /// Keeps meet42's own copy of the calendar (`calendar.db`) current, so a new event reaches the Calendar, Event details
-    /// and the brief. Work42 reads the calendars (`services.calendar`, with the Calendar permission it holds for meet42) and
-    /// the events go to `meet42 sync --events`, which writes the database. Runs at start, whenever Work42 reports the
-    /// calendars changed, and every five minutes as a backstop, while this agent owns the detector lock. It only runs once
-    /// Calendar access has been granted, so it never raises a permission prompt from the background; a failed run is
-    /// logged to the trace and retried on the next trigger.
-    private func beginCalendarSync(_ s: WidgetBackgroundServices) {
-        syncTask?.cancel()
-        syncChangesTask?.cancel()
-        // At start, and every five minutes after as a backstop.
-        syncTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.requestSync(s)
-                try? await Task.sleep(for: .seconds(300))
+    /// Brings the session links and modes the `meet42` CLI kept (`calendar.db`, `modes.json`) into the plugin's own store, once
+    /// (`PluginStore.importLegacyIfNeeded`). It only reads the old files; the outcome is traced.
+    private static func importLegacyData() {
+        let report = PluginStore.shared.importLegacyIfNeeded()
+        func describe(_ outcome: LegacyImportReport.Outcome) -> String {
+            switch outcome {
+            case .imported(let added, let merged, let skipped): return "imported added=\(added) merged=\(merged) skipped=\(skipped)"
+            case .alreadyImported: return "already-imported"
+            case .missing: return "missing"
+            case .failed(let reason): return "failed: \(reason)"
             }
         }
-        // And whenever Work42 reports the calendars changed.
-        syncChangesTask = Task { [weak self] in
-            while !Task.isCancelled {
-                for await _ in s.calendar.changes() {
-                    if Task.isCancelled { return }
-                    await self?.requestSync(s)
-                }
-                // The stream ends at once while Calendar access is not granted: look again in a while.
-                try? await Task.sleep(for: .seconds(30))
-            }
-        }
-    }
-
-    /// One sync at a time: a trigger that arrives while one runs asks for one more when it ends, so the last change is never lost.
-    private func requestSync(_ s: WidgetBackgroundServices) async {
-        if syncRunning {
-            syncAgain = true
-            return
-        }
-        syncRunning = true
-        repeat {
-            syncAgain = false
-            await syncCalendarOnce(s)
-        } while syncAgain && !Task.isCancelled
-        syncRunning = false
-    }
-
-    private func syncCalendarOnce(_ s: WidgetBackgroundServices) async {
-        guard (try? await s.permissions.status(.calendars)) == .granted else { return }
-        let now = Date()
-        let from = now.addingTimeInterval(-7 * 24 * 60 * 60), to = now.addingTimeInterval(90 * 24 * 60 * 60)
-        let events: [CalendarEvent]
-        do {
-            events = try await s.calendar.events(from: from, to: to)
-        } catch {
-            Meet42Trace.log("calendar", "sync-failed", ["reason": "calendar", "error": String(describing: error)])
-            return
-        }
-        // The events travel to the command line in a file in meet42's own folder (the extension may write there).
-        let folder = RealHome.meet42Folder
-        let file = folder.appendingPathComponent("sync-events-\(UUID().uuidString).json")
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(events).write(to: file, options: .atomic)
-        } catch {
-            Meet42Trace.log("calendar", "sync-failed", ["reason": "write", "error": String(describing: error)])
-            return
-        }
-        defer { try? FileManager.default.removeItem(at: file) }
-        let iso = ISO8601DateFormatter()
-        let command = "meet42 sync --events \(calShellQuote(file.path)) --from \(calShellQuote(iso.string(from: from)))"
-            + " --to \(calShellQuote(iso.string(from: to))) --json"
-        guard let result = try? await s.shell.run(command: command, timeout: .seconds(60)) else {
-            Meet42Trace.log("calendar", "sync-failed", ["reason": "shell"])
-            return
-        }
-        if result.exitCode == 0 {
-            Meet42Trace.log("calendar", "sync-ok", ["output": String(result.stdout.prefix(120))])
-        } else {
-            Meet42Trace.log("calendar", "sync-failed", ["exit": String(result.exitCode), "stderr": String(result.stderr.prefix(200))])
-        }
+        Meet42Trace.log("import", "legacy", ["links": describe(report.links), "modes": describe(report.modes)])
     }
 
     // MARK: (a) meet42 watch stream — event-driven, zero polling
@@ -2444,15 +2365,9 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         await dismissDetected(s)
     }
 
-    /// Shell `meet42 now --json`; nil when there is no current/imminent meeting.
+    /// The current or imminent meeting from the calendar service, with its recorded session; nil when there is none.
     private func resolveNow(_ s: WidgetBackgroundServices) async -> DetectedEventPayload? {
-        guard let r = try? await s.shell.run(command: "meet42 now --json"),
-              r.exitCode == 0 else { return nil }
-        let trimmed = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != "null", let data = trimmed.data(using: .utf8) else { return nil }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        return try? dec.decode(DetectedEventPayload.self, from: data)
+        await NowEvent.resolve(calendar: s.calendar, store: .shared)
     }
 
     /// A nearby event is eligible only when assistance is active and its
@@ -2462,8 +2377,7 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         _ s: WidgetBackgroundServices
     ) async -> ResolvedAssistedMeeting? {
         guard let event = await resolveNow(s),
-              let modes = await fetchModes(s),
-              (modes.events[event.id] ?? modes.calendars[event.calendarId] ?? .viewOnly) == .assisted,
+              PluginStore.shared.modes().effectiveMode(eventId: event.id, calendarId: event.calendarId) == .assisted,
               let sessionId = event.sessionId, !sessionId.isEmpty,
               let shown = try? await s.tools.call(
                   server: "work42-session", tool: "session_show", arguments: [:], session: sessionId),
@@ -2656,9 +2570,15 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     /// session start at T-15min under a stable `mtg:<id>` key (idempotent add),
     /// and cancel keys for events that are no longer assisted / gone.
     private func reconcileCycle(_ s: WidgetBackgroundServices) async {
-        // Effective mode per event: event override → calendar default → view_only.
-        guard let modes = await fetchModes(s) else { return }
-        let events = await fetchEvents(s)
+        // Assisted events with no session yet, from the calendar service, the plugin store's modes (event override → calendar
+        // default → view_only) and its session links. A calendar that cannot be read skips the cycle, and the trace says why.
+        let entries: [PrepEntry]
+        do {
+            entries = try await PrepReconciler.entries(calendar: s.calendar, store: .shared)
+        } catch {
+            Meet42Trace.log("reconcile", "calendar-unavailable", ["error": String(describing: error)])
+            return
+        }
         // The workspace to start the sessions in: the widget's own session's, read once per cycle. Without it nothing
         // can be scheduled, so skip the cycle (the next one tries again).
         guard let workspace = await ownWorkspace(s) else {
@@ -2667,22 +2587,15 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         }
 
         var desired: Set<String> = []
-        for e in events {
-            let mode = modes.events[e.id] ?? modes.calendars[e.calendarId] ?? .viewOnly
-            guard mode == .assisted else { continue }
-            // An event that already has a session (created on demand, or automatically earlier) gets no second one.
-            if e.sessionId != nil { continue }
-            let key = "mtg:\(e.id)"
-            desired.insert(key)
-            let at = e.startsAt.addingTimeInterval(-15 * 60)
-            let iso = ISO8601DateFormatter().string(from: at)
+        for e in entries {
+            desired.insert(e.key)
+            let iso = ISO8601DateFormatter().string(from: e.at)
             // add is idempotent on --key — re-adding replaces the entry.
-            let typeId = modes.effectiveType(eventId: e.id, calendarId: e.calendarId)
             _ = try? await s.tools.call(
                 server: "work42-session", tool: "schedule_add",
                 arguments: [
-                    "type": .string(typeId), "workspace": .string(workspace), "name": .string(e.title),
-                    "at": .string(iso), "args": .object(["event_id": .string(e.id)]), "key": .string(key),
+                    "type": .string(e.typeId), "workspace": .string(workspace), "name": .string(e.title),
+                    "at": .string(iso), "args": .object(["event_id": .string(e.eventId)]), "key": .string(e.key),
                 ], session: nil)
         }
 
@@ -2703,25 +2616,6 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
               !payload.workspaceId.isEmpty
         else { return nil }
         return payload.workspaceId
-    }
-
-    private func fetchModes(_ s: WidgetBackgroundServices) async -> ModesPayload? {
-        guard let r = try? await s.shell.run(command: "meet42 modes get --json"),
-              r.exitCode == 0, let data = r.stdout.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(ModesPayload.self, from: data)
-    }
-
-    private func fetchEvents(_ s: WidgetBackgroundServices) async -> [CalEvent] {
-        let iso = ISO8601DateFormatter()
-        let from = Date()
-        let to = Calendar.current.date(byAdding: .day, value: 30, to: from) ?? from
-        let cmd = "meet42 list --from \(calShellQuote(iso.string(from: from)))"
-            + " --to \(calShellQuote(iso.string(from: to))) --json"
-        guard let r = try? await s.shell.run(command: cmd), r.exitCode == 0,
-              let data = r.stdout.data(using: .utf8) else { return [] }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        return (try? dec.decode([CalEvent].self, from: data)) ?? []
     }
 
     // MARK: Subtitle
@@ -2915,6 +2809,12 @@ private struct CalendarRootView: View {
         Group {
             if let store = widget.store {
                 VStack(alignment: .leading, spacing: 0) {
+                    if let problem = store.calendarError {
+                        Label(problem, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: DT.f12))
+                            .foregroundStyle(DT.amber)
+                            .padding(.bottom, DT.s8)
+                    }
                     content(store)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -2974,7 +2874,7 @@ private struct CalendarRootView: View {
                 .foregroundStyle(DT.systemAccent)
             Text("Nothing scheduled in this range")
                 .font(.system(size: DT.f15, weight: .semibold))
-            Text("Events appear here once meet42 has synced your calendar.")
+            Text("Events appear here from the calendars you have given Work42 access to.")
                 .font(.system(size: DT.f12))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
