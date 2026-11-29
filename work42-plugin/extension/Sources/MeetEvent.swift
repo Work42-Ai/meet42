@@ -2,7 +2,8 @@
 // Sources by scripts/sync-shared.sh, because every widget compiles on its own).
 //
 // The session stores only the calendar event id (`meeting/event_id`); everything else is read live through
-// `meet42 show <id> --json`. This file holds the tolerant decoder for that output, the loader, the avatar style
+// Work42's calendar service (`services.calendar`); the session recorded for it comes from `PluginStore`. This file holds the
+// tolerant decoder for the event, the loader, the avatar style
 // (so a person looks the same in the guest list, the transcript and the header label), the RSVP grouping, the meeting
 // provider detection and the relative-time label.
 
@@ -105,8 +106,8 @@ extension MeetEvent.Attendee {
 extension MeetEvent {
 
     /// The event as Work42's calendar service describes it (`services.calendar`), in the shape the widgets draw. The session Work42
-    /// minted for an event is not part of the calendar, so `sessionId` is nil here.
-    init(calendar event: CalendarEvent) {
+    /// minted for an event is not part of the calendar: the caller passes the one `PluginStore` recorded, if any.
+    init(calendar event: CalendarEvent, sessionId: String? = nil) {
         id = event.id
         title = event.title
         calendarTitle = event.calendar
@@ -115,9 +116,9 @@ extension MeetEvent {
         location = event.location
         organizer = event.organizer
         notesHTML = event.notes
-        meetingURL = event.url
+        meetingURL = MeetingURL.extract(url: event.url, location: event.location, notes: event.notes)
         calendarColor = event.calendarColor
-        sessionId = nil
+        self.sessionId = sessionId.flatMap { $0.isEmpty ? nil : $0 }
         startsAt = event.start
         endsAt = event.end
         allDay = event.isAllDay
@@ -138,31 +139,36 @@ enum MeetEventLoader {
     static let lookAhead: TimeInterval = 365 * 86_400
 
     /// The session's linked event: its id comes from session storage `meeting/event_id`.
-    static func load(calendar: any WidgetCalendarService, storage: any WidgetStorageService, shell: (any WidgetShellService)? = nil,
+    static func load(calendar: any WidgetCalendarService, storage: any WidgetStorageService, store: PluginStore = .shared,
                      now: Date = Date()) async -> MeetEventState {
         guard case .string(let id)? = try? await storage.get(namespace: "meeting", key: "event_id"), !id.isEmpty else {
             return .unlinked
         }
-        return await load(eventID: id, calendar: calendar, shell: shell, now: now)
+        return await load(eventID: id, calendar: calendar, store: store, now: now)
     }
 
-    /// One event by its id: the session's `meeting/event_id`, which is the id meet42's calendar copy keeps (`<host event id>:<occurrence
-    /// start>`, see `OccurrenceID`), or a plain id as `services.calendar` reports it. When the calendars do not have the event (or cannot
-    /// be read) and a `shell` is given, the row meet42 kept for it (`meet42 show <id> --json`) is shown instead.
-    static func load(eventID id: String, calendar: any WidgetCalendarService, shell: (any WidgetShellService)? = nil,
+    /// One event by its id: the session's `meeting/event_id`, which is the id meet42 has always filed it under (`<host event id>:<occurrence
+    /// start>`, see `OccurrenceID`), or a plain id as `services.calendar` reports it. The event comes from `services.calendar` alone; the
+    /// session recorded for it (`PluginStore`) is added. An event the calendars no longer have, or a calendar that cannot be read, is a
+    /// named failure.
+    static func load(eventID id: String, calendar: any WidgetCalendarService, store: PluginStore = .shared,
                      now: Date = Date()) async -> MeetEventState {
         let command = "calendar event \(id)"
-        let failure: MeetEventState
         do {
-            if let found = try await find(eventID: id, calendar: calendar, now: now) { return .loaded(MeetEvent(calendar: found)) }
-            failure = .failed(command: command, message: "That event is no longer in your calendars.")
+            if let found = try await find(eventID: id, calendar: calendar, now: now) {
+                return .loaded(MeetEvent(calendar: found, sessionId: store.link(for: MeetEventKey.composite(for: found))?.sessionId))
+            }
+            return .failed(command: command, message: "That event is no longer in your calendars.")
         } catch {
-            let detail = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            failure = .failed(command: command, message: detail.isEmpty ? "Couldn\u{2019}t read your calendar." : detail)
+            return .failed(command: command, message: describe(error, fallback: "Couldn\u{2019}t read your calendar."))
         }
-        if let shell, let stored = await mirrorEvent(eventID: id, shell: shell) { return .loaded(stored) }
-        return failure
+    }
+
+    /// An error as a person reads it: the service's own message (`WidgetServiceError` names what is missing), else `fallback`.
+    static func describe(_ error: any Error, fallback: String) -> String {
+        let detail = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return detail.isEmpty ? fallback : detail
     }
 
     /// The event with this id, or nil when it is in no calendar. Shared by the tiles and the `get_event` tool.
@@ -180,22 +186,7 @@ enum MeetEventLoader {
         return wide.first(where: { $0.id == id })
     }
 
-    /// The row meet42 kept in its calendar copy, read through the CLI, which resolves the same ids.
-    static func mirrorEvent(eventID id: String, shell: any WidgetShellService) async -> MeetEvent? {
-        guard let result = try? await shell.run(command: "meet42 show \(shellQuote(id)) --json"), result.exitCode == 0,
-              let data = result.stdout.data(using: .utf8) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { decoder in
-            let text = try decoder.singleValueContainer().decode(String.self)
-            guard let date = OccurrenceID.parseDate(text) else {
-                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "not an ISO 8601 date: \(text)"))
-            }
-            return date
-        }
-        return try? decoder.decode(MeetEvent.self, from: data)
-    }
-
-    /// An id as meet42's calendar copy writes it: the host's event id, `:`, then the occurrence's start as ISO 8601
+    /// An id as meet42 has always written it (`MeetEventKey.composite`): the host's event id, `:`, then the occurrence's start as ISO 8601
     /// (`4FD6E401-…:tmh33p…@google.com:2026-11-28T22:00:00.000Z`). The host id is the same for every occurrence of a recurring
     /// event, which is why the start is part of it; and the host id itself holds a colon, so the start is cut off from the end.
     struct OccurrenceID {
@@ -230,12 +221,35 @@ enum MeetEventLoader {
             return whole.date(from: text)
         }
     }
-
-    /// POSIX single-quote escaping for a value interpolated into a `/bin/sh -c` command line.
-    static func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 }
 
-private func shellQuote(_ value: String) -> String { MeetEventLoader.shellQuote(value) }
+// MARK: - Meeting URL
+
+/// The join link of an event. Outlook, Teams, Zoom, Meet and Webex put it in the event's URL, its location or its notes, depending on
+/// the sender, so all three are scanned; the provider-specific patterns win over the generic one. (This is the scan `meet42` made when it
+/// kept the calendar copy.)
+nonisolated enum MeetingURL {
+
+    private static let patterns: [String] = [
+        #"https?://teams\.microsoft\.com/l/meetup-join/[^\s\"<>]+"#,
+        #"https?://teams\.live\.com/meet/[^\s\"<>]+"#,
+        #"https?://meet\.google\.com/[a-zA-Z0-9\-_?=&]+"#,
+        #"https?://[a-zA-Z0-9\-_.]*zoom\.us/(j|w|my)/[^\s\"<>]+"#,
+        #"https?://[a-zA-Z0-9\-_.]*webex\.com/(meet|join)/[^\s\"<>]+"#,
+        #"https?://[a-zA-Z0-9\-_.]+/[a-zA-Z0-9\-_/?=&%.]*meet[a-zA-Z0-9\-_/?=&%.]*"#,
+    ]
+
+    static func extract(url: String?, location: String?, notes: String?) -> String? {
+        let haystacks = [url, location, notes].compactMap { $0 }
+        for pattern in patterns {
+            for haystack in haystacks {
+                if let range = haystack.range(of: pattern, options: .regularExpression) { return String(haystack[range]) }
+            }
+        }
+        if let url, url.hasPrefix("http://") || url.hasPrefix("https://") { return url }
+        return nil
+    }
+}
 
 // MARK: - Meeting provider
 

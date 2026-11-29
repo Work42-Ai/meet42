@@ -1,6 +1,6 @@
 // Widget.swift — meet42's Event details widget.
 //
-// Reads the calendar event live through `meet42 show <event_id> --json` (the id is the session's
+// Reads the calendar event live through Work42's calendar service (the id is the session's
 // `meeting/event_id`), so it works without any file in the session and reflects edits made in the calendar.
 // An ad-hoc event session (no calendar event) shows a clean "Not linked" state.
 //
@@ -51,7 +51,7 @@ final class EventDetailsWidget: Work42Widget, Work42WidgetBackground {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                if case .loaded(let loaded) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage, shell: services.shell) {
+                if case .loaded(let loaded) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage) {
                     self?.event = loaded
                 } else {
                     self?.event = nil
@@ -118,7 +118,7 @@ final class EventDetailsLabelAgent: WidgetBackgroundAgent {
             var lastLoad = Date.distantPast
             while !Task.isCancelled {
                 if Date().timeIntervalSince(lastLoad) >= 60 {
-                    if case .loaded(let loaded) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage, shell: services.shell) {
+                    if case .loaded(let loaded) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage) {
                         event = loaded
                     } else {
                         event = nil
@@ -193,7 +193,7 @@ private struct EventDetailsView: View {
         }
         .task {
             while !Task.isCancelled {
-                state = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage, shell: services.shell)
+                state = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage)
                 try? await Task.sleep(for: .seconds(60))
             }
         }

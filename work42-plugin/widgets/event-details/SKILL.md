@@ -9,7 +9,8 @@ description: |
 # Event details widget
 
 Shows the session's calendar event. The session stores only the event id (`meeting/event_id`); the widget runs
-`meet42 show <event_id> --json` on appear and every 60 seconds, so it reflects edits made in the calendar. The agent's
+Work42's calendar service on appear and every 60 seconds, so it reflects edits made in the calendar (an event the
+calendars no longer have is shown as a named error; there is no CLI copy to fall back to). The agent's
 source for the event is the `get_event` tool of the `calendar` MCP: there is no `meeting.json`.
 
 **Card:** the calendar's colour bar, a source chip ("Google · Work") and a status chip, the title, the absolute date

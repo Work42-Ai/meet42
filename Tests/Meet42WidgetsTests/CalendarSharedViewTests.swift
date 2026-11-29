@@ -77,7 +77,10 @@ struct CalendarSharedViewTests {
     private func store(_ storage: SharedStorage) -> CLICalendarStore {
         CLICalendarStore(services: SessionServices(
             composer: StubComposer(), shell: FailingShell(), intents: StubIntents(), storage: storage, pill: StubPill(),
-            sessionId: "s1"))
+            sessionId: "s1"),
+            // A store in a folder of its own: the default one is the person's real ~/.work42/meet42.
+            plugin: PluginStore(folder: FileManager.default.temporaryDirectory
+                .appendingPathComponent("meet42-shared-view-\(UUID().uuidString)", isDirectory: true)))
     }
 
     /// Lets a store's write to storage land.

@@ -10,17 +10,20 @@ events in a Day / Week / Agenda layout (macOS Calendar.app-style hour grid with
 collision-laid-out event blocks, an all-day strip, and a live current-time
 line), and lets you set the AI assist mode per calendar and per event.
 
-- **Data source:** shells the read-only meet42 CLI — `meet42 list --from <iso>
-  --to <iso> --json` for the active window's events, and `meet42 modes get
-  --json` for the per-calendar/-event assist modes. Toggling a mode writes via
-  `meet42 modes set calendar|event <id> <view_only|assisted|ai_scheduled>`. It
-  refreshes on a ~2s timer while mounted. The widget imports no calendar type —
-  it decodes local `CalEvent` / `CalMode` mirrors.
+- **Data source:** Work42's calendar service (`services.calendar`) for the active window's events, and the plugin's own
+  store (`PluginStore`, `~/.work42/meet42/plugin-store/`) for the per-calendar/-event assist modes and the sessions
+  linked to events. Toggling a mode writes `assist.json` there; the onCreate hook writes `links.json`. It refreshes when
+  the calendars report a change, when the store's files change (checked every ~2s while mounted), and every minute. When
+  the calendar service is missing or Calendar access is not granted, the widget shows the service's own error above the
+  grid instead of failing. Events are drawn under the composite id (`<host event id>:<occurrence start>`) that sessions and
+  modes have always been filed under.
+- **One-time import:** on first use `PluginStore` imports the session links (`session_id`, `session_dir`, `prep_fired_at`)
+  from the old `calendar.db` and the modes from `modes.json`, read-only (it reads a private copy of the database). Existing
+  entries in the store win, each source is marked done only when read completely, and re-running changes nothing.
 - **Event session types:** the session an assisted event gets is not always an
   `event`. Each calendar has a session type (default `event`) and one event can
-  override it: `meet42 modes set-type <calendar|event> <id> <typeId|default>`
-  (`default` clears it). `meet42 modes get --json` carries `calendarTypes` and
-  `eventTypes`; the widget's type picker lists the `session_types` tool's rows.
+  override it (`assist.json`: `calendarTypes` / `eventTypes`; clearing one follows the
+  calendar's); the widget's type picker lists the `session_types` tool's rows.
   The event's type is its override, else its calendar's, else `event`. The
   reconciler passes that type, and the workspace of the widget's own session
   (`session_show` → `workspace_id`), to `schedule_add` for the T-15 entry; if the
@@ -63,13 +66,13 @@ line), and lets you set the AI assist mode per calendar and per event.
 
 ## Background sync and the event popup
 
-**Calendar sync.** meet42 keeps its own copy of your calendar (`calendar.db`). While Work42 runs, this widget's background
-agent (the one that holds the detector lock) reads the calendars through Work42's calendar service (`services.calendar`,
-with the Calendar permission Work42 holds for meet42), writes the events to a file in `~/.work42/meet42`, and runs
-`meet42 sync --events <file>`, which writes the database. It runs when it starts, whenever Work42 reports the calendars
-changed, and every five minutes as a backstop, but only after Calendar access has been granted, so it never raises a
-permission prompt from the background. A new or edited event appears within moments. Each run is logged in
-`~/.work42/meet42/trace.jsonl` (`src: calendar`, `sync-ok` / `sync-failed`).
+**No calendar copy.** The plugin no longer keeps a copy of your calendar: every view reads `services.calendar` (with the
+Calendar permission Work42 holds for meet42) when it needs events, so a new or edited event shows up as soon as Work42
+reports the change. The background agent's T-15 reconciler (`PrepReconciler`) reads the next 30 days from the service, the
+modes and session links from `PluginStore`, and schedules a session for each assisted event that has none; mic detection
+(`NowEvent`) picks the current or imminent event the same way. A calendar that cannot be read skips the cycle and is
+logged in `~/.work42/meet42/trace.jsonl` (`src: reconcile`, `calendar-unavailable`); the legacy import is logged as
+`src: import`, `legacy`.
 
 **Event popup.** Clicking an event opens a popup in the Event details style: the calendar's colour bar, source and
 status chips, title, absolute time, the meeting link (with its provider and a copy button), location, guests with their

@@ -1,6 +1,6 @@
 manifest_version: 2
 name: meet42
-version: 2.1.0
+version: 2.2.0
 description: >
   The meeting vertical, extracted from work42 into a first-party plugin
   (meet42-plugin-conversion, M2). Provides the `meeting` workflow (Prepare for
@@ -33,7 +33,7 @@ permissions:
   - name: speech-recognition
     reason: Turns meeting audio into text on this Mac.
   - name: run-commands
-    reason: Runs the meet42 helper that keeps the calendar copy and the recordings readable, until meet42 no longer needs it.
+    reason: Runs the meet42 helper that notices when a call app opens the microphone and lists your microphones, until Work42 does that itself.
 requires: []
 notification_types:
   - id: meeting-detected
