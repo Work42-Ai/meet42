@@ -16,8 +16,8 @@ folder `templates/` next to this file has one template per kind of meeting (`gen
 ## Steps
 
 1. Read the whole transcript (`conversation.jsonl` in the recording directory, from `storage_get
-   meeting/recording_dir | tr -d '"'`), the event (`meet42 show <event id> --json` (the event id is the `storage_get` value for key `meeting/event_id`))
-   and the `meeting-brief` artifact. Storage values print as JSON strings in quotes; `tr -d '"'` strips them.
+   meeting/recording_dir | tr -d '"'`), the event (the `get_event` tool of the `calendar` MCP; it fails with `no_event` for an ad-hoc event)
+   and the `meeting-brief` artifact. The `read_transcript` tool of the `recordings` MCP returns only the latest lines (at most 500), so read the file for the whole transcript. Storage values print as JSON strings in quotes; `tr -d '"'` strips them.
    To link an issue or pull request someone mentioned, look it up with the CLIs of the session's data-source widgets
    (`widget_list`, open or closed, load each skill) rather than guessing a URL. Read all of the transcript before writing anything. Each transcript line has
    `audioStartSeconds`: use it for the `mm:ss` times on decisions, concerns and key moments.

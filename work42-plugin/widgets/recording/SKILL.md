@@ -34,15 +34,8 @@ avatar the guest list shows (the colour comes from the email). The agent writes 
 ## Header labels (every tab)
 
 "Recording didn't start" (amber) while the last Record press failed (the reason is in the tile's banner), which opens
-this widget (`meet42://widget/recording`); "meet42 needs setup" (amber) while `meet42` is missing or any permission is
+this widget (`meet42://widget/recording`); "meet42 needs setup" (amber) while any permission is
 not granted, which opens the permissions widget. There is no label while recording: the Stop button shows the time.
-
-## Prerequisites
-
-meet42 is a separate command-line tool (github.com/Work42-Ai/meet42), not part of the Work42 app. Before relying
-on this, check `command -v meet42`: it must print a path. If it prints nothing, or a meet42 command fails
-because the tool is missing, ask the user whether to install it (never install it without their yes); if they
-agree, follow the `meet42-setup` skill, which checks the command line and the permissions Work42 holds for meet42.
 
 ## Tile
 

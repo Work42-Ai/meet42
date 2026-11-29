@@ -1,6 +1,6 @@
 # meet42 plugin
 
-Built in to Work42: the app installs this plugin and the signed meet42 CLI at launch and updates them with the app. Ask the agent to set meet42 up (the `meet42-setup` skill checks the CLI and walks through permissions).
+Built in to Work42: the app installs this plugin at launch and updates it with the app. The permissions tile shows and grants the permissions it needs.
 
 The meeting vertical, extracted from work42 into a first-party plugin
 (meet42-plugin-conversion, M2). The plugin is **UI + orchestration only** — all

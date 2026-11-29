@@ -32,10 +32,10 @@ The brief's eyebrow names its type ("Standup brief"); the summary stage uses the
 
 ## Steps
 
-1. Read the event: `meet42 show <event id> --json` (the event id is the `storage_get` value for key `meeting/event_id`) (title, time, location,
-   meeting link, organizer, attendees with their replies, `calendarColor`, description as `notesHTML`). Storage values
-   print as JSON, so a string comes back in quotes; `tr -d '"'` strips them, and without it `meet42 show` finds no event.
-   If `meeting/event_id` is unset this is an ad-hoc event: use `general`, say so in the hero, and skip the guest section.
+1. Read the event with the `get_event` tool of the `calendar` MCP (it finds the session's event from `meeting/event_id` itself;
+   title, time, location, meeting link, organizer, attendees with their replies, `calendarColor`, description as `notesHTML`).
+   If `meeting/event_id` is unset the tool fails with `no_event`: this is an ad-hoc event, so use `general`, say so in the hero,
+   and skip the guest section. `list_events` (optional `from`/`to`) shows what else is on the calendar.
 2. Gather context from the session's data sources **before you write anything**. Run `widget_list`: every
    widget in it other than the meeting's own (chat, recording, event details, permissions, annotations) is a data
    source, **whether it is open or closed** (an issue board, pull requests, docs). An `artifact:<id>` entry, such as the
