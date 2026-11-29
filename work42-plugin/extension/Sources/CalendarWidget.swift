@@ -118,7 +118,7 @@ extension CalEvent {
 }
 
 /// A session type the pickers offer: `session_types` rows, by id and name.
-struct CalTypeChoice: Identifiable, Equatable, Decodable {
+nonisolated struct CalTypeChoice: Identifiable, Equatable, Codable, Sendable {
     let id: String
     let name: String
 }
@@ -136,6 +136,10 @@ final class MeetCalendarStore {
     /// Why the events could not be read (the calendar service is missing, or Calendar access is not granted), named for the
     /// person; nil while they can.
     var calendarError: String?
+    var actionError: String?
+    var waitingForMac = false
+    private var refreshing = false
+    private var remoteLinks: [String: SessionLink] = [:]
     /// Per-calendar assistance preferences, keyed by `calendarId`.
     var calendarModes: [String: CalMode] = [:]
     /// Per-event overrides, keyed by `eventId`. Beats the calendar default.
@@ -269,12 +273,23 @@ final class MeetCalendarStore {
 
     /// One event in full, for the event popup: from the calendars (`services.calendar`), with the session recorded for it.
     func loadMeetEvent(_ id: String) async -> MeetEventState {
-        await MeetEventLoader.load(eventID: id, calendar: services.calendar, store: plugin)
+        if let remote {
+            do {
+                let event = try await remote.event(id: id).calendarEvent()
+                return .loaded(MeetEvent(calendar: event, sessionId: remoteLinks[MeetEventKey.composite(for: event)]?.sessionId))
+            } catch { return .failed(command: "get_event", message: MeetPluginToolsTransport.message(error)) }
+        }
+        return await MeetEventLoader.load(eventID: id, calendar: services.calendar, store: plugin)
     }
 
     /// Creates the event's session in the foreground through the app's global `session.open` intent, so Work42
     /// shows its "Setting up your Session" overlay and then opens the session selected. Throws when the intent fails.
     func createEventSession(eventId: String, title: String) async throws {
+        if let remote {
+            let _: WidgetJSONValue = try await remote.call(WidgetJSONValue.self, mcp: "calendar", tool: "open_event_session",
+                arguments: ["id": .string(eventId), "title": .string(title)], changing: true)
+            return
+        }
         let typeId = events.first { $0.id == eventId }.map(effectiveType(for:)) ?? eventTypes[eventId] ?? "event"
         try await services.intents.execute(id: "session.open", params: [
             "typeId": .string(typeId),
@@ -285,6 +300,13 @@ final class MeetCalendarStore {
 
     /// Cancels the automatic session entry for an event whose session was created on demand.
     func cancelScheduledSession(for eventId: String) async {
+        if let remote {
+            do {
+                let _: WidgetJSONValue = try await remote.call(WidgetJSONValue.self, mcp: "calendar", tool: "cancel_event_schedule",
+                    arguments: ["id": .string(eventId)], changing: true)
+            } catch { actionError = MeetPluginToolsTransport.message(error) }
+            return
+        }
         _ = try? await services.tools.call(
             server: "work42-session", tool: "schedule_cancel",
             arguments: ["key": .string("mtg:\(eventId)")], session: nil)
@@ -293,9 +315,16 @@ final class MeetCalendarStore {
     @ObservationIgnored private let plugin: PluginStore
     @ObservationIgnored private var changesTask: Task<Void, Never>?
 
-    init(services: SessionServices, plugin: PluginStore = .shared) {
+    @ObservationIgnored private let remote: MeetPluginToolsTransport?
+
+    init(services: SessionServices, plugin: PluginStore = .shared, remoteTools: (any WidgetPluginToolService)? = nil) {
         self.services = services
         self.plugin = plugin
+        #if os(iOS)
+        remote = MeetPluginToolsTransport(tools: remoteTools ?? services.pluginTools)
+        #else
+        remote = remoteTools.map { MeetPluginToolsTransport(tools: $0) }
+        #endif
     }
 
     // MARK: Window
@@ -384,18 +413,29 @@ final class MeetCalendarStore {
     }
 
     private func refreshIfStoreChanged() async {
+        if remote != nil { await refresh(); return }
         let signature = storeSignature()
         guard signature != lastSignature || Date().timeIntervalSince(lastRefresh) >= Self.fallbackInterval else { return }
         await refresh()
     }
 
     func start() {
-        guard timer == nil else { return }
+        guard timer == nil, changesTask == nil else { return }
+        if remote != nil {
+            changesTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    await self?.refresh()
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                }
+            }
+            return
+        }
         Task { await refresh() }
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refreshIfStoreChanged() }
         }
         // The stream ends at once while Calendar access is not granted; the one-minute refresh then picks the events up.
+        guard remote == nil else { return }
         let calendar = services.calendar
         changesTask = Task { [weak self] in
             for await _ in calendar.changes() {
@@ -413,6 +453,31 @@ final class MeetCalendarStore {
     }
 
     func refresh() async {
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false; waitingForMac = false }
+        if let remote {
+            waitingForMac = true
+            await adoptSharedView()
+            let (from, to) = window
+            do {
+                let answer = try await remote.events(from: from, to: to)
+                remoteLinks = answer.links ?? [:]
+                if let types = answer.sessionTypes { sessionTypes = types }
+                events = try answer.events.map { summary in
+                    let event = try summary.calendarEvent()
+                    return CalEvent(calendar: event, link: remoteLinks[MeetEventKey.composite(for: event)])
+                }
+                if let modes = answer.modes {
+                    calendarModes = modes.calendars
+                    eventModes = modes.events
+                    calendarTypes = modes.calendarTypes
+                    eventTypes = modes.eventTypes
+                }
+                calendarError = nil
+            } catch { calendarError = MeetPluginToolsTransport.message(error) }
+            return
+        }
         // Taken before the reads, so a change landing while they run is picked up next tick.
         lastSignature = storeSignature()
         lastRefresh = Date()
@@ -456,14 +521,40 @@ final class MeetCalendarStore {
 
     /// Set a calendar's session type; nil goes back to `event`.
     func setCalendarType(_ id: String, _ typeId: String?) {
+        if remote != nil {
+        setRemotePreference(scope: "calendar", id: id, kind: "type", value: typeId)
+        return
+        }
         calendarTypes[id] = typeId  // optimistic
         persist("calendar session type") { try $0.setCalendarType(typeId, for: id) }
+
     }
 
     /// Set one event's session type; nil follows its calendar.
     func setEventType(_ id: String, _ typeId: String?) {
+        if remote != nil {
+        setRemotePreference(scope: "event", id: id, kind: "type", value: typeId)
+        return
+        }
         eventTypes[id] = typeId  // optimistic
         persist("event session type") { try $0.setEventType(typeId, for: id) }
+
+    }
+
+    private func setRemotePreference(scope: String, id: String, kind: String, value: String?) {
+        guard let remote else { return }
+        actionError = nil
+        Task {
+            waitingForMac = true
+            defer { waitingForMac = false }
+            do {
+                var args: [String: WidgetJSONValue] = ["scope": .string(scope), "id": .string(id), "kind": .string(kind)]
+                if let value { args["value"] = .string(value) }
+                let _: AssistModes = try await remote
+                    .call(AssistModes.self, mcp: "calendar", tool: "set_preference", arguments: args, changing: true)
+                await refresh()
+            } catch { actionError = MeetPluginToolsTransport.message(error) }
+        }
     }
 
     /// Writes a change to the plugin store, then reads everything again; a failed write is traced and the refresh puts back
@@ -489,13 +580,23 @@ final class MeetCalendarStore {
     }
 
     func setCalendarMode(_ id: String, _ m: CalMode) {
+        if remote != nil {
+        setRemotePreference(scope: "calendar", id: id, kind: "mode", value: m.rawValue)
+        return
+        }
         calendarModes[id] = m  // optimistic
         persist("calendar mode") { try $0.setCalendarMode(m, for: id) }
+
     }
 
     func setEventMode(_ id: String, _ m: CalMode) {
+        if remote != nil {
+        setRemotePreference(scope: "event", id: id, kind: "mode", value: m.rawValue)
+        return
+        }
         eventModes[id] = m  // optimistic
         persist("event mode") { try $0.setEventMode(m, for: id) }
+
     }
 
     // MARK: Grouping / derived
@@ -2801,6 +2902,8 @@ private struct CalendarRootView: View {
         Group {
             if let store = widget.store {
                 VStack(alignment: .leading, spacing: 0) {
+                    if store.waitingForMac { ProgressView("Waiting for the Mac…") }
+                    if let problem = store.actionError { Label(problem, systemImage: "exclamationmark.triangle") }
                     if let problem = store.calendarError {
                         Label(problem, systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: DT.f12))

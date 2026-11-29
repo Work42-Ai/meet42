@@ -83,6 +83,37 @@ struct CalendarSharedViewTests {
                 .appendingPathComponent("meet42-shared-view-\(UUID().uuidString)", isDirectory: true)))
     }
 
+    @Test("remote calendar refreshes after an outage without touching local plugin files or replaying preferences")
+    func remoteRecovery() async throws {
+        let tools = RemoteTools()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = MeetCalendarStore(services: SessionServices(
+            composer: StubComposer(), shell: FailingShell(), intents: StubIntents(), storage: SharedStorage(), pill: StubPill(), sessionId: "s1"),
+            plugin: PluginStore(folder: folder), remoteTools: tools)
+        let event = CalendarEvent(id: "event", title: "Remote review", start: Date(timeIntervalSince1970: 1000), end: Date(timeIntervalSince1970: 2000), calendar: "Work", calendarId: "cal")
+        let key = MeetEventKey.composite(for: event)
+        await tools.list(MeetEventList(events: [MeetEventSummary(event)], modes: AssistModes(calendars: ["cal": .assisted]), links: [key: SessionLink(sessionId: "meeting", sessionDir: nil, prepFiredAt: nil)]))
+        await model.refresh()
+        #expect(model.events.first?.sessionId == "meeting" && model.events.first?.title == "Remote review")
+        #expect(model.calendarModes["cal"] == .assisted)
+        await tools.fail(PluginToolFailure(code: "mac_unreachable", message: "No Mac"))
+        await model.refresh()
+        #expect(model.calendarError?.contains("Mac asleep or unreachable") == true)
+        #expect(model.events.count == 1, "keep the previous snapshot while offline")
+        await tools.fail(nil)
+        await tools.delay(.milliseconds(30))
+        let refresh = Task { await model.refresh() }
+        await Task.yield()
+        #expect(model.waitingForMac)
+        await refresh.value
+        #expect(model.calendarError == nil && !model.waitingForMac)
+        if case .loaded(let detail) = await model.loadMeetEvent(key) { #expect(detail.sessionId == "meeting") }
+        else { Issue.record("Expected remote event detail") }
+        #expect(!FileManager.default.fileExists(atPath: folder.path), "the iPad must not import or read a local plugin store")
+        #expect(await tools.calls.allSatisfy { ["list_events", "get_event"].contains($0.tool) })
+    }
+
     /// Lets a store's write to storage land.
     private func settle() async throws { try await Task.sleep(for: .milliseconds(80)) }
 

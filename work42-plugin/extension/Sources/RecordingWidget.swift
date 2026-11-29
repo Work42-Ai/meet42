@@ -991,7 +991,11 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
     }
 
     func makeView(services: SessionServices) -> AnyView {
+        #if os(iOS)
+        AnyView(RemoteRecordingView(services: services))
+        #else
         AnyView(RecordingTileView(services: services))
+        #endif
     }
 
     // MARK: Work42WidgetPill
