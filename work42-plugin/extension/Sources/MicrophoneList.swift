@@ -37,8 +37,6 @@ nonisolated enum MicrophoneList {
 func followMicrophoneList(
     service: any WidgetAudioService,
     retryDelay: Duration = .seconds(30),
-    permissionRecheck: Duration = .seconds(15),
-    permissionGranted: @escaping @MainActor () async -> Bool,
     onDevices: @escaping @MainActor ([AudioInputDevice]) -> Void,
     onEnded: @escaping @MainActor (HostServiceIssue) -> Void
 ) async {
@@ -55,7 +53,6 @@ func followMicrophoneList(
         }
         if Task.isCancelled { return }
         onEnded(issue)
-        guard await issue.waitToRetry(retryDelay: retryDelay, permissionRecheck: permissionRecheck,
-                                      permissionGranted: permissionGranted) else { return }
+        guard await issue.waitToRetry(retryDelay: retryDelay) else { return }
     }
 }

@@ -188,7 +188,7 @@ private func speakersPath(sessionDir: String) -> String {
     (sessionDir as NSString).appendingPathComponent("speakers.json")
 }
 
-/// Parse the text of the transcript (`meet42 transcript`, one JSON line per row) line by line; empty when undecodable.
+/// Parse the text of the transcript (`conversation.jsonl`, one JSON line per row) line by line; empty when undecodable.
 private func parseConversation(raw: String) -> [RecordingLine] {
     raw
         .components(separatedBy: "\n")
@@ -223,7 +223,6 @@ private func parseSpeakers(data: Data) -> [String: ResolvedSpeaker] {
     return out
 }
 
-/// What `meet42 transcript --dir <dir> --json` prints: a recording's two transcript files, verbatim.
 /// What the Mac pushes of a recording to a device that cannot read its files (the stream the host serves as `widget:recording`'s
 /// `transcript`): the newest whole lines of `conversation.jsonl`, exactly as the file holds them, and `speakers.json` as text.
 /// The lines then take the same path the Mac's own file read takes, `parseConversation` into the shared `ConversationView`.
@@ -347,11 +346,10 @@ func setMeetingValue(_ key: String, _ value: String, tools: any WidgetToolServic
 /// WORKTREE path, but `storage.json` actually lives in the chat-session
 /// metadata directory — a real work42-core bug (`SessionDiscovery`/
 /// `StorageCommand` resolve the wrong directory for a non-task session's
-/// env-matched/registry-matched storage lookup) that silently breaks the
-/// shelled CLI path. `services.storage` sidesteps it entirely: it's backed
-/// directly by `SessionStorageBackend(sessionDirectory: resolved.
-/// sessionDirectory)` — the CORRECT directory, no shell/CLI indirection at
-/// all. nil for a session with no recording attached yet (a plain event
+/// env-matched/registry-matched storage lookup). `services.storage` sidesteps
+/// it entirely: it's backed directly by `SessionStorageBackend(sessionDirectory:
+/// resolved.sessionDirectory)` — the CORRECT directory, with no command in
+/// between. nil for a session with no recording attached yet (a plain event
 /// session, or one where Record hasn't been clicked).
 func fetchRecordingDir(services: SessionServices) async -> String? {
     guard let value = try? await services.storage.get(namespace: "meeting", key: "recording_dir"),
@@ -573,7 +571,6 @@ private final class RecordingMeetingModel {
         guard let services else { return }
         await watchCalls(
             service: services.microphoneActivity, scope: bundleId,
-            permissionGranted: { (try? await services.permissions.status(.microphone)) == .granted },
             onStarted: { [weak self] in self?.watchIssue = nil },
             onEdge: { [weak self] edge in self?.handleCallEdge(edge) },
             onEnded: { [weak self] end in self?.watchEnded(end) })
@@ -733,8 +730,8 @@ private final class RecordingMeetingAgent: WidgetBackgroundAgent {
             if needsSetup {
                 labels.append(WidgetHeaderLabel(text: "meet42 needs setup", systemIcon: "wrench.and.screwdriver", tint: .warning, url: permissionsLink))
             }
-            // The microphone label already says what a refused permission needs; a watch that is off for another reason says so.
-            if let issue = model?.watchIssue, !(needsSetup && issue.needsPermission) {
+            // A watch that is off says so (an old Work42, or the stream broke and is being opened again).
+            if let issue = model?.watchIssue {
                 labels.append(WidgetHeaderLabel(text: issue.shortLabel, systemIcon: "mic.slash", tint: .warning, url: permissionsLink))
             }
             if labels != headerLabels { headerLabels = labels }
@@ -972,12 +969,11 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
         recordingStartedAt = snapshot.startedAt
     }
 
-    /// Follows Work42's input device list and keeps the store's copy current. A list that cannot be read (permission, an old Work42)
-    /// is traced once and shown as the menu's last row; `followMicrophoneList` opens it again when that can help.
+    /// Follows Work42's input device list and keeps the store's copy current. A list that cannot be read (an old Work42, a broken
+    /// stream) is traced once and shown as the menu's last row; `followMicrophoneList` opens it again when that can help.
     private func followMicrophones(_ svc: SessionServices) async {
         await followMicrophoneList(
             service: svc.audio,
-            permissionGranted: { (try? await svc.permissions.status(.microphone)) == .granted },
             onDevices: { [weak self] devices in
                 self?.micIssue = nil
                 do { try PluginStore.shared.cacheMicrophones(MicrophoneList.cached(devices)) } catch {
@@ -1088,14 +1084,14 @@ private struct RecordingTileView: View {
     /// `speakers.json`, re-read only when the watcher sees it change (not on every transcript update).
     @State private var speakers: [String: ResolvedSpeaker] = [:]
     #if !os(macOS)
-    /// The transcript as the Mac last answered it (`meet42 transcript`): this device cannot read the recording's files.
+    /// The transcript as the Mac last answered it (`RecordingTranscriptWire`): this device cannot read the recording's files.
     @State private var remoteLines: [RecordingLine] = []
     @State private var remoteSpeakers: [String: ResolvedSpeaker] = [:]
     #endif
     /// This session's `meeting/recording_dir` pointer — the recording now
     /// lives there, not in the session's own worktree (meet42-recording-
-    /// lifecycle-rework s1: `meet42 record` owns its own store). nil until
-    /// resolved (a quick shell call, so this is near-instant in the common
+    /// lifecycle-rework s1). nil until
+    /// resolved (a quick storage read, so this is near-instant in the common
     /// case where the pointer was already seeded before this pill/tile ever
     /// mounted — see the `.task` below for the "Record clicked after the
     /// tile was already open" case, where it resolves once the pointer

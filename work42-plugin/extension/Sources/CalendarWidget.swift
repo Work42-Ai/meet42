@@ -6,9 +6,8 @@
 // Work42PluginKit + Work42UI. The original drove everything through Flow42Core's
 // MeetingsStore / CalendarStore / PlannedDayStore / CalendarSyncService and
 // mixed real EventKit meetings with AI-schedule fires and work-blocks. A plugin
-// widget can't import Flow42Core, and the meet42 CLI only exposes calendar
-// events + per-calendar/-event assist modes, so this is SCOPED TO CALENDAR
-// DATA ONLY:
+// widget can't import Flow42Core, and meet42 only keeps calendar events +
+// per-calendar/-event assist modes, so this is SCOPED TO CALENDAR DATA ONLY:
 //
 //   • Day / Week / Agenda calendar-event rendering is ported faithfully.
 //   • The per-calendar assist-mode picker (settings popover) and the per-event
@@ -17,13 +16,12 @@
 //   • DROPPED: all AI-schedule UI/code (the "+ New schedule" sheet, the AI
 //     Scheduler toggle, AISchedulesView, the AIPopover, AI-fire pills, the
 //     All/My/AI display filter, AI-schedule session handoff). DROPPED too: the
-//     sync-status / access-state header chip (there is no `meet42 status` verb)
-//     and the "Open in Calendar" action.
+//     sync-status / access-state header chip and the "Open in Calendar" action.
 //     TODO(meet42): work-blocks/AI-schedules re-added via a separate collection.
 //
-// DATA: a CLICalendarStore shells `meet42` (list + modes) and decodes local
-// CalEvent / CalMode mirrors, refreshing on a ~2s timer while mounted (the CLI
-// poll replaces the app store's db-mtime poller).
+// DATA: a MeetCalendarStore reads events from `services.calendar` and modes,
+// session types and links from `PluginStore`, into local CalEvent / CalMode
+// mirrors.
 
 #if canImport(AppKit)
 import AppKit
@@ -125,13 +123,13 @@ struct CalTypeChoice: Identifiable, Equatable, Decodable {
     let name: String
 }
 
-// MARK: - CLICalendarStore (the name is historic: it no longer runs the CLI)
+// MARK: - MeetCalendarStore
 
 /// The subset of MeetingsStore's published surface the calendar-only views read. Events come from `services.calendar`; modes,
 /// session types and session links from `PluginStore`. The sync-status / access-state header chip is dropped (out of scope).
 @Observable
 @MainActor
-final class CLICalendarStore {
+final class MeetCalendarStore {
 
     /// Events in the active window, sorted by `startsAt`.
     var events: [CalEvent] = []
@@ -503,7 +501,7 @@ final class CLICalendarStore {
     // MARK: Grouping / derived
 
     /// Calendars represented in the current events, paired with their mode —
-    /// derived locally (the CLI has no calendar-choices verb).
+    /// derived locally.
     var calendarChoices: [CalChoice] {
         var map: [String: (title: String, source: CalEvent.Source, count: Int)] = [:]
         for e in events {
@@ -891,7 +889,7 @@ struct WeekTimeline: View {
 
     private var days: [Date] {
         let cal = Calendar.current
-        let start = CLICalendarStore.startOfWeek(referenceDate)
+        let start = MeetCalendarStore.startOfWeek(referenceDate)
         return (0..<7).compactMap { cal.date(byAdding: .day, value: $0, to: start) }
     }
 
@@ -1018,7 +1016,7 @@ struct WeekTimeline: View {
 
     private func nowIfThisWeek(at now: Date = Date()) -> Date? {
         let cal = Calendar.current
-        let start = CLICalendarStore.startOfWeek(referenceDate)
+        let start = MeetCalendarStore.startOfWeek(referenceDate)
         guard let end = cal.date(byAdding: .day, value: 7, to: start) else { return nil }
         return (now >= start && now < end) ? now : nil
     }
@@ -1761,7 +1759,7 @@ private struct CalendarPreferenceRow: View {
 //       presents the calendar widget's DETECTED pill with the app's native
 //       icon.
 //   (b) Start sequence — RECORD-FIRST (meet42-recording-lifecycle-rework):
-//       Record now / the 10s auto-start fires `meet42 record start`
+//       Record now / the 10s auto-start fires `MeetingRecorder.shared.start`
 //       IMMEDIATELY — session-agnostic, allocates its own recordings dir,
 //       returns within well under 1s. The session comes AFTER, off the
 //       critical path: YES (a calendar event already has one linked, e.g. a
@@ -2085,9 +2083,8 @@ private struct ResolvedAssistedMeeting {
 /// process — follows the microphone activity stream and runs the prompt/mint
 /// pipeline. `WidgetBackgroundHost` starts one agent instance per (session × widget);
 /// with N alive sessions that's N independent watchers each prompting/minting
-/// for the same mic event (observed live, back when the watch was a `meet42`
-/// child process: two watchers, two call opens and two `prompt-shown`s ~1ms apart
-/// for the SAME Chrome session).
+/// for the same mic event (observed live: two watchers, two call opens and two
+/// `prompt-shown`s ~1ms apart for the SAME Chrome session).
 ///
 /// Uses an OS-level `flock()` rather than a hand-rolled "read the claim file,
 /// check if the pid is alive, then overwrite it" scheme — that read-then-write
@@ -2113,7 +2110,7 @@ private enum DetectorLock {
     /// own detector), so a "heldFD >= 0 → return true" fast path (as if that
     /// meant "I already hold it") actually told EVERY instance in the
     /// process "you have it" the instant the first one claimed it —
-    /// confirmed live: two watch children spawned from one PID.
+    /// confirmed live: two watchers started from one PID.
     /// Once held, every other claim() in this process must get false; only
     /// release() (called by the true owner's stop()) reopens it.
     static func claim() -> Bool {
@@ -2230,8 +2227,9 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
 
     // MARK: Legacy data (one-time import)
 
-    /// Brings the session links and modes the `meet42` CLI kept (`calendar.db`, `modes.json`) into the plugin's own store, once
-    /// (`PluginStore.importLegacyIfNeeded`). It only reads the old files; the outcome is traced.
+    /// Brings the session links, modes and microphone choice meet42 kept in its old files (`calendar.db`, `modes.json`,
+    /// `mic-input-device.json`, `mics-cache.json`) into the plugin's own store, once (`PluginStore.importLegacyIfNeeded`). It only
+    /// reads the old files; the outcome is traced.
     private static func importLegacyData() {
         let report = PluginStore.shared.importLegacyIfNeeded()
         func describe(_ outcome: LegacyImportReport.Outcome) -> String {
@@ -2253,7 +2251,6 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         watchTask = Task { [weak self] in
             await watchCalls(
                 service: s.microphoneActivity, scope: nil,
-                permissionGranted: { (try? await s.permissions.status(.microphone)) == .granted },
                 onStarted: { [weak self] in self?.headerLabels = [] },
                 onEdge: { [weak self] edge in await self?.handleCallEdge(edge, s) },
                 onEnded: { [weak self] end in await self?.watchEnded(end, s) })
@@ -2661,7 +2658,7 @@ final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgrou
 
     /// Created in `activate(services:)`, torn down in `deactivate()`. Nil until
     /// activate fires; `CalendarRootView` shows a ProgressView while nil.
-    private(set) var store: CLICalendarStore?
+    private(set) var store: MeetCalendarStore?
 
     @ObservationIgnored private var activatedServices: SessionServices?
 
@@ -2669,7 +2666,7 @@ final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgrou
 
     func activate(services: SessionServices) {
         activatedServices = services
-        let s = CLICalendarStore(services: services)
+        let s = MeetCalendarStore(services: services)
         store = s
         s.start()
     }
@@ -2702,7 +2699,7 @@ final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgrou
                 actionAreaStyle: .menu(
                     options: { [weak self] in
                         guard let self, let store = self.store else { return [] }
-                        return CLICalendarStore.ViewMode.allCases.map { mode in
+                        return MeetCalendarStore.ViewMode.allCases.map { mode in
                             WidgetIntentMenuOption(
                                 id: mode.rawValue,
                                 title: mode.label,
@@ -2712,7 +2709,7 @@ final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgrou
                     },
                     onSelect: { [weak self] rawValue in
                         guard let self, let store = self.store,
-                              let mode = CLICalendarStore.ViewMode(rawValue: rawValue)
+                              let mode = MeetCalendarStore.ViewMode(rawValue: rawValue)
                         else { return }
                         store.setViewMode(mode)
                     }
@@ -2797,7 +2794,7 @@ final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgrou
 // MARK: - CalendarRootView
 
 private struct CalendarRootView: View {
-    /// The owning CalendarWidget provides the shared CLICalendarStore (populated in activate(services:)).
+    /// The owning CalendarWidget provides the shared MeetCalendarStore (populated in activate(services:)).
     let widget: CalendarWidget
 
     var body: some View {
@@ -2833,7 +2830,7 @@ private struct CalendarRootView: View {
     // MARK: Content router
 
     @ViewBuilder
-    private func content(_ store: CLICalendarStore) -> some View {
+    private func content(_ store: MeetCalendarStore) -> some View {
         switch store.viewMode {
         case .day:
             DayTimelineView(
@@ -2880,7 +2877,7 @@ private struct CalendarRootView: View {
 
     // MARK: Labels
 
-    fileprivate static func periodLabel(_ store: CLICalendarStore) -> String {
+    fileprivate static func periodLabel(_ store: MeetCalendarStore) -> String {
         let f = DateFormatter()
         switch store.viewMode {
         case .day:    f.dateFormat = "MMMM d, yyyy"; return f.string(from: store.referenceDate)
@@ -2889,13 +2886,13 @@ private struct CalendarRootView: View {
         }
     }
 
-    fileprivate static func periodSubLabel(_ store: CLICalendarStore) -> String {
+    fileprivate static func periodSubLabel(_ store: MeetCalendarStore) -> String {
         switch store.viewMode {
         case .day:
             let f = DateFormatter(); f.dateFormat = "EEEE"; return f.string(from: store.referenceDate)
         case .week:
             let cal = Calendar.current
-            let start = CLICalendarStore.startOfWeek(store.referenceDate)
+            let start = MeetCalendarStore.startOfWeek(store.referenceDate)
             let end = cal.date(byAdding: .day, value: 6, to: start) ?? start
             let f = DateFormatter(); f.dateFormat = "MMM d"
             return "\(f.string(from: start)) — \(f.string(from: end))"
@@ -2904,7 +2901,7 @@ private struct CalendarRootView: View {
         }
     }
 
-    fileprivate static func subtitle(_ store: CLICalendarStore) -> String {
+    fileprivate static func subtitle(_ store: MeetCalendarStore) -> String {
         let count = store.events.count
         return count == 1 ? "1 event" : "\(count) events"
     }
@@ -2914,7 +2911,7 @@ private struct CalendarRootView: View {
 
 /// The ⚙ popover's content, reading the store live so a toggle shows its new state at once.
 private struct CalendarSettingsPopoverHost: View {
-    let store: CLICalendarStore
+    let store: MeetCalendarStore
 
     var body: some View {
         CalendarSettingsPopover(
@@ -2931,7 +2928,7 @@ private struct CalendarSettingsPopoverHost: View {
 private struct CalendarPillView: View {
     let services: SessionServices
 
-    @State private var store: CLICalendarStore?
+    @State private var store: MeetCalendarStore?
 
     var body: some View {
         Group {
@@ -2980,7 +2977,7 @@ private struct CalendarPillView: View {
         }
         .onAppear {
             if store == nil {
-                let s = CLICalendarStore(services: services)
+                let s = MeetCalendarStore(services: services)
                 s.viewMode = .agenda
                 store = s
                 s.start()

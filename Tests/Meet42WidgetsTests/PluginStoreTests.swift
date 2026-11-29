@@ -1,4 +1,4 @@
-// PluginStoreTests.swift — the plugin's own session-link and assist-mode store, the one-time import of what the `meet42` CLI kept
+// PluginStoreTests.swift — the plugin's own session-link and assist-mode store, the one-time import of what meet42's old files kept
 // (calendar.db, modes.json), the composite event ids, the prep reconciler and the call -> event resolution (WOR-901 slice 2).
 // Every test works in a folder of its own: nothing here reads or writes the person's ~/.work42.
 
@@ -23,7 +23,7 @@ private struct Row {
     var prepFiredAt: String? = nil
 }
 
-/// Makes a `calendar.db` with the CLI's real schema (the columns the importer reads, plus the NOT NULL ones).
+/// Makes a `calendar.db` with the old database's real schema (the columns the importer reads, plus the NOT NULL ones).
 @discardableResult
 private func makeDatabase(at folder: URL, rows: [Row], keepOpenInWAL: Bool = false) -> OpaquePointer? {
     let path = folder.appendingPathComponent("calendar.db").path
@@ -256,7 +256,7 @@ struct LegacyImportTests {
         if case .imported(let added, let merged, _) = report.modes { #expect(added == 5 && merged == 1) } else { Issue.record("modes not imported") }
     }
 
-    @Test("rows still in the write-ahead log (the CLI had not checkpointed) are imported")
+    @Test("rows still in the write-ahead log (not yet checkpointed) are imported")
     func writeAheadLog() throws {
         let folder = tempFolder()
         let open = makeDatabase(at: folder, rows: [Row(eventId: "ev-wal", sessionId: "S-WAL")], keepOpenInWAL: true)
@@ -528,7 +528,7 @@ struct NowEventTests {
         #expect(resolve([calendarEvent("starting", in: 4)]) != nil)
         #expect(resolve([calendarEvent("later", in: 6)]) == nil)
         #expect(resolve([calendarEvent("over", in: -40, lasting: 30)]) == nil)
-        // As the CLI's `now` did: a meeting's window opens five minutes before its start, and the soonest start wins.
+        // A meeting's window opens five minutes before its start, and the soonest start wins.
         let both = resolve([calendarEvent("next", in: 3), calendarEvent("on", in: -5, lasting: 20), calendarEvent("longer", in: -30, lasting: 60)])
         #expect(both?.id == MeetEventKey.composite(for: calendarEvent("longer", in: -30)))
     }

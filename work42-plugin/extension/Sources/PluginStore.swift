@@ -1,5 +1,5 @@
-// PluginStore.swift — the plugin's own record of two things the `meet42` command line used to keep in its calendar database
-// (WOR-901 slice 2): which Work42 session belongs to which calendar event, and the assist modes (and session types) picked for
+// PluginStore.swift — the plugin's own record of things meet42 used to keep in files of its own (WOR-901 slices 2 and 3): which
+// Work42 session belongs to which calendar event, and the assist modes (and session types) picked for
 // calendars and events.
 //
 // `services.storage` is scoped to one session (and `set` writes into the calling widget's namespace of that session), so it cannot
@@ -27,7 +27,7 @@ import Work42PluginKit
 /// The id meet42 files an occurrence under, and how it is rebuilt from what `services.calendar` reports.
 nonisolated enum MeetEventKey {
 
-    /// `<host event id>:<occurrence start as fractional-seconds ISO 8601>`, the id `meet42 sync` wrote (an id is the same for every
+    /// `<host event id>:<occurrence start as fractional-seconds ISO 8601>`, the id meet42 has always filed under (an id is the same for every
     /// occurrence of a recurring event, which is why the start is part of it).
     static func composite(hostID: String, start: Date) -> String {
         "\(hostID):\(iso(start))"
@@ -112,7 +112,7 @@ nonisolated struct AssistModes: Codable, Equatable, Sendable {
         self.eventTypes = eventTypes
     }
 
-    // Tolerant like the CLI's file: a map that is missing decodes as empty.
+    // Tolerant like the old `modes.json`: a map that is missing decodes as empty.
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         calendars = try c.decodeIfPresent([String: CalMode].self, forKey: .calendars) ?? [:]
@@ -408,7 +408,7 @@ nonisolated final class PluginStore: @unchecked Sendable {
         return LegacyImportReport(links: links, modes: modes)
     }
 
-    /// The chosen microphone (`mic-input-device.json`) and the device list the CLI cached (`mics-cache.json`). A damaged selection
+    /// The chosen microphone (`mic-input-device.json`) and the device list the old picker cached (`mics-cache.json`). A damaged selection
     /// file imports nothing and is tried again; a damaged cache is only a cache and is skipped. The choice already in this store wins.
     private func importMicrophoneLocked(state: inout ImportState) -> LegacyImportReport.Outcome {
         if state.microphone != nil { return .alreadyImported }
@@ -568,7 +568,7 @@ nonisolated enum LegacyImportError: Error, CustomStringConvertible {
 }
 
 /// Reads the session links out of meet42's `calendar.db` without touching it: the database (and its write-ahead log, which holds the
-/// newest rows while the CLI is in use) is copied to a private folder and opened there read-only.
+/// newest rows while another process has it open) is copied to a private folder and opened there read-only.
 nonisolated enum LegacyCalendarDatabase {
 
     static func readLinks(from database: URL) throws -> LegacyLinkRows {
@@ -663,7 +663,7 @@ nonisolated struct LegacyModes {
     static func read(from url: URL) throws -> LegacyModes {
         let data: Data
         do { data = try Data(contentsOf: url) } catch { throw LegacyImportError.cannotRead(String(describing: error)) }
-        // An empty file is what the CLI's own loader treats as an empty store.
+        // An empty file has always meant an empty store.
         if data.allSatisfy({ $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }) { return LegacyModes() }
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw LegacyImportError.cannotRead("modes.json is not a JSON object")

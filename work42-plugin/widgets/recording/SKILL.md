@@ -12,15 +12,15 @@ meeting session:
 
 1. Render `<meeting/recording_dir>/conversation.jsonl` as live chat bubbles.
 2. Present the active-meeting pill with the detected app identity and session.
-3. Watch that app's mic state and own the 10-second Stay/Stop decision.
+3. Follow that app's microphone activity and own the 10-second Stay/Stop decision.
 
 Calendar owns global mic-open detection and session creation. Capture is Work42's: the
 extension records through `services.audio` and writes the transcript from `services.speech`
 (`MeetingRecorder`), which has no mic-close or UI policy and ends only when this widget (or Calendar's
 setup failure path) asks it to, or when its scope ends (Work42 quit, the agent's session went away).
 
-Microphone is **You** and system audio is **Them**. The voices within Them are not told apart (the speaker diarization the
-old `meet42 record` daemon ran is not part of Work42's speech service); the agent can still name Them in `speakers.json`.
+Microphone is **You** and system audio is **Them**. The voices within Them are not told apart (Work42's speech service does
+no speaker diarization); the agent can still name Them in `speakers.json`.
 
 ## Transcript avatars and speaker names
 
@@ -56,7 +56,7 @@ Recording:
 | `started_at` | ISO 8601 capture start. |
 | `title` | Matched calendar title, or detected app name for ad-hoc calls. |
 | `source_app` | Detected meeting app display name. |
-| `source_bundle_id` | Bundle id used for the native icon and scoped mic watch. |
+| `source_bundle_id` | Bundle id used for the native icon and the scoped microphone activity. |
 | `scheduled_start` / `scheduled_end` | Optional matched-event bounds. |
 | `ended_at` | Written only when Recording/manual controls explicitly stop. |
 
@@ -67,18 +67,21 @@ the recorder is running in before presenting or controlling the pill.
 
 `RecordingMeetingAgent` is one agent per session. It reconciles storage with
 recording status once on activation/relaunch and once when the pill mounts,
-then presents the pill for an active recording and starts:
+then presents the pill for an active recording and follows Work42's microphone
+activity (`services.microphoneActivity`, SDK 3.6.0) scoped to
+`meeting/source_bundle_id` and its helper processes.
 
-```text
-meet42 watch --bundle-id <meeting/source_bundle_id> --json
-```
-
-The scoped watcher emits the initial state and later open/close edges for only
-that detected app. While recording or awaiting the mic-close decision, one
-cancellable 15-second activity heartbeat keeps the already-active background
-session alive; it has no authority to wake an inactive session. There is no
-perpetual per-session storage polling. All watcher, reconciliation, countdown,
-and heartbeat tasks are cancelled when the agent stops or hot-reloads.
+The stream starts with a snapshot of what is recording now, then reports when
+that app opens or closes the microphone; only the first opener and the last
+closer count. If the stream ends, the header shows "Call detection paused" (or
+"Update Work42 to 3.6" on an older Work42), nothing is concluded about the call,
+and it is opened again after a short wait. Listing devices and microphone
+activity need no permission: macOS does not protect them. While recording or
+awaiting the mic-close decision, one cancellable 15-second activity heartbeat
+keeps the already-active background session alive; it has no authority to wake
+an inactive session. There is no perpetual per-session storage polling. All
+microphone activity, reconciliation, countdown, and heartbeat tasks are
+cancelled when the agent stops or hot-reloads.
 
 Mic-open keeps or restores the active state. Mic-close shows a 10-second
 `Auto-stopping` prompt. `Stay` suppresses further close handling until the app
@@ -114,10 +117,14 @@ title, replacing row 2 with `Auto-stopping in Ns`, **Stay**, and **Stop**.
 
 The action-area microphone picker and manual Record/Stop remain available. They are the `selectMic`, `record-start`
 and `record-stop` intents (palette ids `widget.recording.record-start` and `widget.recording.record-stop`), the same on the
-Mac, on the iPad (served by the Mac) and for agents. The picker lists inputs with `meet42 mics` and saves the choice
-(`meet42 mics select`); the recorder passes it to Work42 as the microphone to record. Record returns at once and the start
+Mac, on the iPad (served by the Mac) and for agents. The picker lists Work42's input devices
+(`services.audio.inputDeviceChanges()`, kept current as devices come and go) and saves the choice, by Core Audio UID, in
+the plugin's own store (`~/.work42/meet42/plugin-store/microphone.json`; with no choice the system default input is
+marked). The first time, the choice and device list are imported once, read-only, from the old
+`~/.work42/meet42/mic-input-device.json` and `mics-cache.json`. The recorder passes the choice to Work42 as the microphone
+to record. Record returns at once and the start
 finishes in the background (the first Record can wait on macOS's permission prompts); a failure shows in the tile's banner
 (`recording/start_error`). Manual Record starts the recorder, stores
 `recording_dir` and `started_at`, and presents Recording. Because manual
-recordings have no `source_bundle_id`, they show `In Progress` and do not run a
-mic watcher. Manual Stop uses the same explicit stop and `ended_at` path.
+recordings have no `source_bundle_id`, they show `In Progress` and do not follow
+microphone activity. Manual Stop uses the same explicit stop and `ended_at` path.

@@ -1,12 +1,12 @@
 // CallActivity.swift — noticing that a call app opened or closed the microphone, from Work42's microphone activity stream
-// (`services.microphoneActivity`, SDK 3.6.0). It replaces the `meet42 watch` command with the same meaning:
+// (`services.microphoneActivity`, SDK 3.6.0):
 //
 //   • An app counts when its bundle id is one of the six call apps (`CallCatalog`), or, scoped, is the one app a meeting is in
 //     (the id or `id.<anything>`: a browser's helper process holds the microphone, not the browser).
 //   • The call OPENS when the first such process starts recording and CLOSES when the last one stops: only that edge is reported,
 //     so a second helper starting or one of two stopping says nothing. Work42 already waits 0.5 s before it reports a stop, so a
 //     call that blinks off and on never reaches here as a close.
-//   • An app already recording when the stream starts (a `.snapshot`) opens the call at once, as `watch` did at launch. A scoped
+//   • An app already recording when the stream starts (a `.snapshot`) opens the call at once. A scoped
 //     stream that starts with nothing recording reports one close, which is how a meeting whose call already ended is noticed.
 
 import Foundation
@@ -19,7 +19,7 @@ nonisolated struct CallApp: Equatable, Sendable {
 }
 
 nonisolated enum CallCatalog {
-    /// Bundle ids of the known call and video apps with their display names (what `meet42 watch` matched).
+    /// Bundle ids of the known call and video apps with their display names.
     static let apps: [CallApp] = [
         CallApp(name: "Zoom", bundleId: "us.zoom.xos"),
         CallApp(name: "Teams", bundleId: "com.microsoft.teams2"),
@@ -73,11 +73,14 @@ nonisolated struct CallActivityTracker: Sendable {
             add(client)
         case .stopped(let client):
             holders[client.pid] = nil
+        @unknown default:
+            // A kind of event a later Work42 adds: it says nothing this tracker knows how to read.
+            return nil
         }
         return recompute()
     }
 
-    /// The stream ended: nothing is known any more. The next stream starts from a snapshot, as a new `watch` did.
+    /// The stream ended: nothing is known any more. The next stream starts from a snapshot.
     mutating func reset() {
         holders = [:]
         wasActive = false
@@ -113,17 +116,13 @@ nonisolated struct CallWatchEnd: Equatable, Sendable {
 
 /// Follows the microphone activity stream until the task is cancelled, handing each call edge to `onEdge`.
 ///
-/// When the stream ends (an error, or Work42 closing it, which is what taking the permission back looks like) the tracker is
-/// cleared and `onEnded` says why, so the owner drops what it knew and shows a message. Then it tries again: after `retryDelay` for
-/// a plain failure, and for a refused permission only once `permissionGranted()` says it is granted (so nobody is asked again and
-/// again). An old Work42 or a missing declaration ends the watch for good.
+/// When the stream ends (an error, or Work42 closing it) the tracker is cleared and `onEnded` says why, so the owner drops what it
+/// knew and shows a message. Then it tries again after `retryDelay`. An old Work42 ends the watch for good.
 @MainActor
 func watchCalls(
     service: any WidgetMicrophoneActivityService,
     scope: String?,
     retryDelay: Duration = .seconds(2),
-    permissionGranted: @escaping @MainActor () async -> Bool,
-    permissionRecheck: Duration = .seconds(15),
     onStarted: @escaping @MainActor () -> Void = {},
     onEdge: @escaping @MainActor (CallEdge) async -> Void,
     onEnded: @escaping @MainActor (CallWatchEnd) async -> Void
@@ -146,7 +145,6 @@ func watchCalls(
         if Task.isCancelled { return }
         tracker.reset()
         await onEnded(CallWatchEnd(issue: issue))
-        guard await issue.waitToRetry(retryDelay: retryDelay, permissionRecheck: permissionRecheck,
-                                      permissionGranted: permissionGranted) else { return }
+        guard await issue.waitToRetry(retryDelay: retryDelay) else { return }
     }
 }

@@ -19,7 +19,10 @@ line), and lets you set the AI assist mode per calendar and per event.
   modes have always been filed under.
 - **One-time import:** on first use `PluginStore` imports the session links (`session_id`, `session_dir`, `prep_fired_at`)
   from the old `calendar.db` and the modes from `modes.json`, read-only (it reads a private copy of the database). Existing
-  entries in the store win, each source is marked done only when read completely, and re-running changes nothing.
+  entries in the store win, each source is marked done only when read completely, and re-running changes nothing. The
+  microphone choice (`mic-input-device.json`, `mics-cache.json`) is imported the same way.
+- **Stream ends:** if the microphone activity stream ends, an undecided prompt is taken down, the header says "Call
+  detection paused" (or "Update Work42 to 3.6" on an older Work42), and the stream is opened again after a short wait.
 - **Event session types:** the session an assisted event gets is not always an
   `event`. Each calendar has a session type (default `event`) and one event can
   override it (`assist.json`: `calendarTypes` / `eventTypes`; clearing one follows the
@@ -33,8 +36,10 @@ line), and lets you set the AI assist mode per calendar and per event.
   button opens a settings popover with a per-calendar AI-assistance toggle.
   Colors: AI Assisted = violet, View only = blue, AI scheduled = orange.
 - **Detection pill:** the Calendar background agent is the sole pre-session
-  mic-open owner. One machine-wide `meet42 watch` stream presents the detected
-  call app's native icon with Skip / Record now and a 10-second countdown. It is
+  mic-open owner. One machine-wide stream of Work42's microphone activity
+  (`services.microphoneActivity`, SDK 3.6.0, for Zoom, Teams, Slack, FaceTime,
+  Chrome and Safari and their helper processes; no permission needed) presents
+  the detected call app's native icon with Skip / Record now and a 10-second countdown. It is
   shown as the `meet42.meeting-detected` notification (declared in `plugin.yaml`
   `notification_types`, posted with `notification_post` and taken down with
   `notification_dismiss`), in the theme accent, so it queues behind any other pill.

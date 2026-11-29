@@ -1,4 +1,4 @@
-// MeetToolsTests.swift — the meet42 MCP tools and the event loader that no longer shells out to the CLI (WOR-901).
+// MeetToolsTests.swift — the meet42 MCP tools and the event loader that reads `services.calendar` (WOR-901).
 
 import Foundation
 import Testing
@@ -189,7 +189,7 @@ struct MeetToolsTests {
         #expect(try await MeetEventLoader.find(eventID: Self.composite, calendar: calendar, now: now)?.title == "Verbatim")
     }
 
-    @Test("a mirror id the calendars do not have fails by name: there is no CLI copy to fall back to")
+    @Test("a mirror id the calendars do not have fails by name: there is no local copy to fall back to")
     func compositeWithoutEventFails() async {
         let calendar = FakeCalendar([])
         if case .failed(let command, let message) = await MeetEventLoader.load(eventID: Self.composite, calendar: calendar, store: tempStore(), now: now) {

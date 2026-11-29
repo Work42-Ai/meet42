@@ -226,8 +226,7 @@ enum MeetEventLoader {
 // MARK: - Meeting URL
 
 /// The join link of an event. Outlook, Teams, Zoom, Meet and Webex put it in the event's URL, its location or its notes, depending on
-/// the sender, so all three are scanned; the provider-specific patterns win over the generic one. (This is the scan `meet42` made when it
-/// kept the calendar copy.)
+/// the sender, so all three are scanned; the provider-specific patterns win over the generic one.
 nonisolated enum MeetingURL {
 
     private static let patterns: [String] = [

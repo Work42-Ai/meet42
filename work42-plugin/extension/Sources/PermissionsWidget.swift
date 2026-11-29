@@ -8,8 +8,7 @@
 //   permissions.status(_:)    where one stands, without asking anyone
 //   permissions.request(_:)   asks as the first use would: Work42's pill, then macOS's own prompt (which names Work42)
 //
-// All four rows are always shown, granted or not. The `meet42` command line is still what agents read the calendar and the
-// recordings with, so the tile also says which version is installed, and says so when it is not.
+// All four rows are always shown, granted or not.
 
 import Foundation
 import Observation
