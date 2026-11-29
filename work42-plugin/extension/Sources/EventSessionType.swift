@@ -1,8 +1,7 @@
 // EventSessionType.swift — the `calendar` MCP of an Event session (WOR-901).
 //
 // What an Event session's agent can read of its calendar: the event the session is for, and the days around it. It reads through
-// `services.calendar` (Work42 holds the Calendar permission), where it used to run the `meet42` command line. The answers are
-// shaped in MeetTools.swift.
+// `services.calendar` (Work42 holds the Calendar permission). The answers are shaped in MeetTools.swift.
 
 import Foundation
 import Work42PluginKit

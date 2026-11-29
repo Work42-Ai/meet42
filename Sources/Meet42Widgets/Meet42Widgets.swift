@@ -3,7 +3,7 @@
 // On the Mac the meet42 extension runs the widgets and Work42 hosts them. Anything else that shows these widgets (the Work42
 // iPad app) links this library instead: one SwiftPM target (`Meet42PluginWidgets`) built from the extension's own files, and
 // this file maps a widget id to its view. The widgets reach the Mac only through `SessionServices`
-// (shell, storage, files, platform), so on an iPad those calls are answered by the paired Mac.
+// (storage, files, calendar, platform), so on an iPad those calls are answered by the paired Mac.
 //
 // What stays on the Mac, on purpose: the action-area intents (Record, Stop, Join, the calendar's navigation) and the
 // background agents (call detection, header labels). The Mac hosts and runs them, and the iPad already shows and

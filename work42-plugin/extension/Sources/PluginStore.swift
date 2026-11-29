@@ -1,5 +1,5 @@
-// PluginStore.swift — the plugin's own record of two things the `meet42` command line used to keep in its calendar database
-// (WOR-901 slice 2): which Work42 session belongs to which calendar event, and the assist modes (and session types) picked for
+// PluginStore.swift — the plugin's own record of things meet42 used to keep in files of its own (WOR-901 slices 2 and 3): which
+// Work42 session belongs to which calendar event, and the assist modes (and session types) picked for
 // calendars and events.
 //
 // `services.storage` is scoped to one session (and `set` writes into the calling widget's namespace of that session), so it cannot
@@ -27,7 +27,7 @@ import Work42PluginKit
 /// The id meet42 files an occurrence under, and how it is rebuilt from what `services.calendar` reports.
 nonisolated enum MeetEventKey {
 
-    /// `<host event id>:<occurrence start as fractional-seconds ISO 8601>`, the id `meet42 sync` wrote (an id is the same for every
+    /// `<host event id>:<occurrence start as fractional-seconds ISO 8601>`, the id meet42 has always filed under (an id is the same for every
     /// occurrence of a recurring event, which is why the start is part of it).
     static func composite(hostID: String, start: Date) -> String {
         "\(hostID):\(iso(start))"
@@ -55,6 +55,47 @@ nonisolated struct SessionLink: Codable, Equatable, Sendable {
     var isEmpty: Bool { (sessionId ?? "").isEmpty && (sessionDir ?? "").isEmpty && (prepFiredAt ?? "").isEmpty }
 }
 
+/// An input device as the picker remembers it between launches.
+nonisolated struct CachedMicrophone: Codable, Equatable, Sendable {
+    var uid: String
+    var name: String
+    var isDefault: Bool = false
+
+    init(uid: String, name: String, isDefault: Bool = false) {
+        self.uid = uid
+        self.name = name
+        self.isDefault = isDefault
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        uid = try c.decode(String.self, forKey: .uid)
+        name = try c.decode(String.self, forKey: .name)
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+    }
+
+    private enum Keys: String, CodingKey { case uid, name, isDefault }
+}
+
+/// The plugin's microphone settings: the uid the person chose (nil: system default) and the devices last listed.
+nonisolated struct MicrophoneRecord: Codable, Equatable, Sendable {
+    var selected: String?
+    var devices: [CachedMicrophone] = []
+
+    init(selected: String? = nil, devices: [CachedMicrophone] = []) {
+        self.selected = selected
+        self.devices = devices
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        selected = try c.decodeIfPresent(String.self, forKey: .selected)
+        devices = try c.decodeIfPresent([CachedMicrophone].self, forKey: .devices) ?? []
+    }
+
+    private enum Keys: String, CodingKey { case selected, devices }
+}
+
 nonisolated struct AssistModes: Codable, Equatable, Sendable {
     var calendars: [String: CalMode] = [:]
     var events: [String: CalMode] = [:]
@@ -71,7 +112,7 @@ nonisolated struct AssistModes: Codable, Equatable, Sendable {
         self.eventTypes = eventTypes
     }
 
-    // Tolerant like the CLI's file: a map that is missing decodes as empty.
+    // Tolerant like the old `modes.json`: a map that is missing decodes as empty.
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         calendars = try c.decodeIfPresent([String: CalMode].self, forKey: .calendars) ?? [:]
@@ -133,9 +174,45 @@ nonisolated final class PluginStore: @unchecked Sendable {
     private var linksURL: URL { root.appendingPathComponent("links.json") }
     private var assistURL: URL { root.appendingPathComponent("assist.json") }
     private var importURL: URL { root.appendingPathComponent("import.json") }
+    private var microphoneURL: URL { root.appendingPathComponent("microphone.json") }
 
     /// The files whose size and modification time say the store changed (the Calendar polls them cheaply).
     var watchedPaths: [String] { [linksURL.path, assistURL.path] }
+
+    // MARK: Microphone
+
+    /// The microphone the person chose and the input devices last seen (what the picker draws before the live list arrives).
+    func microphones() -> MicrophoneRecord {
+        locked { microphoneLocked() }
+    }
+
+    /// The microphone to record from, as `AudioRecordingRequest.microphoneDevice` takes it; nil when none was chosen (the system
+    /// default input records).
+    func selectedMicrophone() -> String? {
+        let uid = microphones().selected
+        return (uid ?? "").isEmpty ? nil : uid
+    }
+
+    /// Stores the person's choice (nil goes back to the system default). Calling it again with the same value changes nothing.
+    func selectMicrophone(_ uid: String?) throws {
+        try lockedThrowing {
+            var record = microphoneLocked()
+            let value = (uid ?? "").isEmpty ? nil : uid
+            guard record.selected != value else { return }
+            record.selected = value
+            try writeMicrophoneLocked(record)
+        }
+    }
+
+    /// Remembers the devices of the live list. Writes only when the list changed.
+    func cacheMicrophones(_ devices: [CachedMicrophone]) throws {
+        try lockedThrowing {
+            var record = microphoneLocked()
+            guard record.devices != devices else { return }
+            record.devices = devices
+            try writeMicrophoneLocked(record)
+        }
+    }
 
     // MARK: Links
 
@@ -214,6 +291,16 @@ nonisolated final class PluginStore: @unchecked Sendable {
         return importLocked()
     }
 
+    /// Runs only the microphone part of the legacy import if this process has not yet (`importLegacyIfNeeded` runs it too).
+    @discardableResult
+    func importMicrophoneIfNeeded() -> LegacyImportReport.Outcome {
+        lock.lock()
+        defer { lock.unlock() }
+        imported = true
+        var state = readOwnFile(importURL, ImportState.self) ?? ImportState()
+        return importMicrophoneLocked(state: &state)
+    }
+
     // MARK: Locked internals
 
     private func locked<T>(_ body: () -> T) -> T {
@@ -270,6 +357,26 @@ nonisolated final class PluginStore: @unchecked Sendable {
         return nil
     }
 
+    private func microphoneLocked() -> MicrophoneRecord {
+        readOwnFile(microphoneURL, MicrophoneRecord.self) ?? MicrophoneRecord()
+    }
+
+    private func writeMicrophoneLocked(_ record: MicrophoneRecord) throws {
+        try write(MicrophoneFile(record: record), to: microphoneURL)
+    }
+
+    /// `microphone.json` on disk: the record under a version.
+    private struct MicrophoneFile: Encodable {
+        var version = 1
+        var selected: String?
+        var devices: [CachedMicrophone]
+
+        init(record: MicrophoneRecord) {
+            selected = record.selected
+            devices = record.devices
+        }
+    }
+
     private func write<T: Encodable>(_ value: T, to url: URL) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
@@ -290,13 +397,70 @@ nonisolated final class PluginStore: @unchecked Sendable {
         var version = 1
         var links: ImportMarker?
         var modes: ImportMarker?
+        var microphone: ImportMarker?
     }
 
     private func importLocked() -> LegacyImportReport {
         var state = readOwnFile(importURL, ImportState.self) ?? ImportState()
         let links = importLinksLocked(state: &state)
         let modes = importModesLocked(state: &state)
+        _ = importMicrophoneLocked(state: &state)
         return LegacyImportReport(links: links, modes: modes)
+    }
+
+    /// The chosen microphone (`mic-input-device.json`) and the device list the old picker cached (`mics-cache.json`). A damaged selection
+    /// file imports nothing and is tried again; a damaged cache is only a cache and is skipped. The choice already in this store wins.
+    private func importMicrophoneLocked(state: inout ImportState) -> LegacyImportReport.Outcome {
+        if state.microphone != nil { return .alreadyImported }
+        let selectionFile = legacyFolder.appendingPathComponent("mic-input-device.json")
+        let cacheFile = legacyFolder.appendingPathComponent("mics-cache.json")
+        let fileManager = FileManager.default
+        let hasSelection = fileManager.fileExists(atPath: selectionFile.path)
+        let hasCache = fileManager.fileExists(atPath: cacheFile.path)
+        guard hasSelection || hasCache else { return .missing }
+
+        var skipped = 0
+        var selected: String?
+        if hasSelection {
+            do {
+                let data = try Data(contentsOf: selectionFile)
+                guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw LegacyImportError.cannotRead("mic-input-device.json is not a JSON object")
+                }
+                if let uid = object["uid"] as? String, !uid.isEmpty { selected = uid } else { skipped += 1 }
+            } catch {
+                return .failed(String(describing: error))
+            }
+        }
+        var devices: [CachedMicrophone] = []
+        if hasCache {
+            if let data = try? Data(contentsOf: cacheFile), let rows = (try? JSONSerialization.jsonObject(with: data)) as? [Any] {
+                for row in rows {
+                    if let row = row as? [String: Any], let uid = row["uid"] as? String, !uid.isEmpty, let name = row["name"] as? String {
+                        devices.append(CachedMicrophone(uid: uid, name: name))
+                    } else {
+                        skipped += 1
+                    }
+                }
+            } else {
+                skipped += 1
+            }
+        }
+
+        var record = microphoneLocked()
+        var added = 0, merged = 0
+        if let selected {
+            if (record.selected ?? "").isEmpty { record.selected = selected; added += 1 } else { merged += 1 }
+        }
+        if record.devices.isEmpty, !devices.isEmpty { record.devices = devices; added += devices.count }
+        do {
+            if added > 0 { try writeMicrophoneLocked(record) }
+            state.microphone = marker(added: added, merged: merged, skipped: skipped)
+            try write(state, to: importURL)
+        } catch {
+            return .failed(String(describing: error))
+        }
+        return .imported(added: added, merged: merged, skipped: skipped)
     }
 
     private func marker(added: Int, merged: Int, skipped: Int) -> ImportMarker {
@@ -404,7 +568,7 @@ nonisolated enum LegacyImportError: Error, CustomStringConvertible {
 }
 
 /// Reads the session links out of meet42's `calendar.db` without touching it: the database (and its write-ahead log, which holds the
-/// newest rows while the CLI is in use) is copied to a private folder and opened there read-only.
+/// newest rows while another process has it open) is copied to a private folder and opened there read-only.
 nonisolated enum LegacyCalendarDatabase {
 
     static func readLinks(from database: URL) throws -> LegacyLinkRows {
@@ -499,7 +663,7 @@ nonisolated struct LegacyModes {
     static func read(from url: URL) throws -> LegacyModes {
         let data: Data
         do { data = try Data(contentsOf: url) } catch { throw LegacyImportError.cannotRead(String(describing: error)) }
-        // An empty file is what the CLI's own loader treats as an empty store.
+        // An empty file has always meant an empty store.
         if data.allSatisfy({ $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }) { return LegacyModes() }
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw LegacyImportError.cannotRead("modes.json is not a JSON object")

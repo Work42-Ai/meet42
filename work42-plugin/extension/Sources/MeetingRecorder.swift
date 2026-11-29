@@ -1,19 +1,18 @@
 // MeetingRecorder.swift — recording a meeting through Work42's audio and speech services.
 //
-// meet42 used to record with a daemon of its own (`meet42 record start`), which held the microphone, system-audio and speech
+// meet42 used to record with a daemon of its own, which held the microphone, system-audio and speech
 // permissions. macOS does not give those to an extension, so Work42 holds them and records for the plugin (SDK 3.3.0):
 // `services.audio` writes a file per source (microphone, system audio) and `services.speech` turns the live audio into text.
 // This type is the one thing in the extension that owns a recording, so the Recording tile, the calendar's auto-record and an
 // agent all go through it:
 //
 //   • start(...)   begins capture into ~/.work42/meet42/recordings/<recordingId>/ and the transcript, and takes the machine's one
-//                  recording slot: a second start is refused, never queued (what `record start` did).
+//                  recording slot: a second start is refused, never queued.
 //   • stop(...)    ends capture, lets the transcript finish and gives the slot back.
-//   • isRecording(dir:) is the truth every surface reads ("is MY session's recording the one running"), replacing
-//                  `meet42 record status`.
+//   • isRecording(dir:) is the truth every surface reads ("is MY session's recording the one running").
 //
 // The transcript is written to `conversation.jsonl` in the same line shape the old engine wrote (`ts`, `speaker` You/Them,
-// `text`, `audioStartSeconds`/`audioEndSeconds`, `lineId`), so the tile, `meet42 transcript` and the summary skill read it as
+// `text`, `audioStartSeconds`/`audioEndSeconds`, `lineId`), so the tile, the `recordings` MCP and the summary skill read it as
 // before. The microphone side is "You" and the system audio is "Them". Voices within "Them" are not told apart (the speaker
 // diarization the old daemon ran is not part of Work42's speech service); a name is still given to "Them" afterwards through
 // `speakers.json`, as before.
@@ -100,9 +99,13 @@ final class MeetingRecorder {
     /// question after 120 s, so waiting longer would only be waiting for nothing.
     var speechPreflightTimeout: Duration = .seconds(120)
 
-    init(folder: URL = RealHome.meet42Folder, requestFolder: String = "~/.work42/meet42") {
+    /// Where the chosen microphone is read from.
+    private let store: PluginStore
+
+    init(folder: URL = RealHome.meet42Folder, requestFolder: String = "~/.work42/meet42", store: PluginStore? = nil) {
         self.folder = folder
         self.requestFolder = requestFolder
+        self.store = store ?? (folder == RealHome.meet42Folder ? PluginStore.shared : PluginStore(folder: folder))
     }
 
     /// Segments seen so far, by source. Counts only: the text is never kept here or traced.
@@ -217,7 +220,7 @@ final class MeetingRecorder {
 
         let request = AudioRecordingRequest(
             sources: [.microphone, .systemAudio], directory: "\(requestFolder)/recordings/\(recordingId)",
-            microphoneDevice: Self.selectedMicrophone(in: folder))
+            microphoneDevice: store.selectedMicrophone())
         // The microphone and system-audio permissions are asked by Work42 inside `startRecording`; the extension sees only the
         // outcome, so that is what is traced (`permission-granted` / `permission-denied` below).
         Meet42Trace.log("record", "start-begin", [
@@ -350,14 +353,6 @@ final class MeetingRecorder {
 
     // MARK: Helpers
 
-    /// The microphone the person chose in the tile's picker (`meet42 mics select`), or nil for the system default.
-    static func selectedMicrophone(in folder: URL) -> String? {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent("mic-input-device.json")),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let uid = object["uid"] as? String, !uid.isEmpty else { return nil }
-        return uid
-    }
-
     /// Maps a failed start to the reasons the tile knows.
     static func failure(for error: any Error) -> (reason: String, message: String) {
         if let permission = error as? PluginPermissionError {
@@ -380,7 +375,7 @@ final class MeetingRecorder {
 // MARK: - ConversationWriter
 
 /// Appends the transcript to `conversation.jsonl`, one JSON line per finished segment, in the shape the Recording tile and
-/// `meet42 transcript` read. One `write` per line, so a reader never sees half a line.
+/// the `recordings` MCP read. One `write` per line, so a reader never sees half a line.
 final class ConversationWriter: @unchecked Sendable {
     private let file: URL
     private let lock = NSLock()
@@ -411,7 +406,7 @@ final class ConversationWriter: @unchecked Sendable {
 
     /// The words still being recognized, one per source, in `partial.json` beside the conversation (an array of lines in the
     /// conversation's shape, with a fixed `lineId` per source so the tile replaces it in place). Never part of the
-    /// conversation: `meet42 transcript` and the summary read only finished lines.
+    /// conversation: the `recordings` MCP and the summary read only finished lines.
     nonisolated static let partialFileName = "partial.json"
     private var partials: [String: [String: Any]] = [:]
     private var partialFile: URL { file.deletingLastPathComponent().appendingPathComponent(Self.partialFileName) }

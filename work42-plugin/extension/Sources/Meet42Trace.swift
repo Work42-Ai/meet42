@@ -1,7 +1,7 @@
 // Meet42Trace.swift — the pipeline trace log, one logger for every widget of the plugin.
 //
-// Appends one JSON line per event to ~/.work42/meet42/trace.jsonl (`meet42 trace` reads it). Best-effort: it never throws and
-// never blocks. An extension has no environment of the person's shell, so the two switches that were environment variables are
+// Appends one JSON line per event to ~/.work42/meet42/trace.jsonl. Best-effort: it never throws and never blocks. An extension
+// has no environment variables of the person's, so the two switches that were environment variables are
 // `services.storage` keys under the `meet42` namespace now: `meet42/trace` (`"0"` turns the log off, anything else leaves it on)
 // and `meet42/perf` (`"1"` turns the per-update timing lines on). A widget or agent calls `configure` when it starts.
 
