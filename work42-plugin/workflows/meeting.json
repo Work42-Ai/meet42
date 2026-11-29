@@ -1180,6 +1180,54 @@
       "kind": "mcp",
       "pattern": "mcp__work42-artifact__artifact_remove",
       "action": "block"
+    },
+    {
+      "stage": "Prepare for Meeting",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_calendar__*",
+      "action": "allow"
+    },
+    {
+      "stage": "Prepare for Meeting",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_recordings__*",
+      "action": "allow"
+    },
+    {
+      "stage": "In Meeting",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_calendar__*",
+      "action": "allow"
+    },
+    {
+      "stage": "In Meeting",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_recordings__*",
+      "action": "allow"
+    },
+    {
+      "stage": "Summary",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_calendar__*",
+      "action": "allow"
+    },
+    {
+      "stage": "Summary",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_recordings__*",
+      "action": "allow"
+    },
+    {
+      "stage": "Done",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_calendar__*",
+      "action": "allow"
+    },
+    {
+      "stage": "Done",
+      "kind": "mcp",
+      "pattern": "mcp__meet42_recordings__*",
+      "action": "allow"
     }
   ]
 }
