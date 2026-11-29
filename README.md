@@ -60,9 +60,8 @@ details (with the guest list), recording, annotations, the calendar, and a **mee
 the four permissions above and lets you grant each. The plugin runs in its own extension process (`runtime: extension`) and
 reaches the microphone, speech recognition and calendars only through Work42's services (SDK 3.3.0). Its Brief and Recap tabs show the meeting's brief and summary as
 artifact tiles (they appear once the agent writes them). It is built in to Work42: it is installed by the app at launch,
-can't be removed or updated on its own, and is pinned by git tag in Work42's `BuiltInPlugins.json`. Ask the agent in any
-Work42 session to set up meet42: it follows the plugin's `meet42-setup` skill, which checks the tool and walks you through
-the permissions.
+can't be removed or updated on its own, and is pinned by git tag in Work42's `BuiltInPlugins.json`. The meet42 permissions
+tile shows where each of the four permissions stands and lets you grant them.
 
 ## Develop
 

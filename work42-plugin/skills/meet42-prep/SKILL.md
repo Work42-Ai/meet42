@@ -13,20 +13,13 @@ description: |
 You were woken up automatically 15 minutes before a meeting. Your job
 is to produce a focused briefing the user can scan in under a minute.
 
-## Prerequisites
-
-meet42 is a separate command-line tool (github.com/Work42-Ai/meet42), not part of the Work42 app. Before relying
-on this, check `command -v meet42`: it must print a path. If it prints nothing, or a meet42 command fails
-because the tool is missing, ask the user whether to install it (never install it without their yes); if they
-agree, follow the `meet42-setup` skill, which checks the command line and the permissions Work42 holds for meet42.
-
 ## What you have
 
 - A `meeting.json` snapshot **inside your session directory**
   (`<sessionDir>/meeting.json`, sibling to `transcript.jsonl`).
   This is the authoritative event context — title, time, attendees,
   organizer, location, join link, notes.
-- `meet42 show <event_id>` for the freshest copy.
+- The `get_event` tool of the `calendar` MCP for the freshest copy.
 - Whatever other connectors / tools you've been granted (Gmail,
   GitHub, Linear, Notion, etc.).
 
@@ -64,8 +57,8 @@ output a single line — "Solo block. No prep needed." Don't pad.
 
 ## Failure modes to flag
 
-- If you can't read `meeting.json`, fall back to `meet42 show next`
-  and say so in the briefing.
+- If you can't read `meeting.json`, fall back to the `get_event` tool
+  (or `list_events` to find the next meeting) and say so in the briefing.
 - If connectors are unavailable, surface that in one line at the
   bottom ("Linear / Notion not connected — limited context") rather
   than apologising for it.

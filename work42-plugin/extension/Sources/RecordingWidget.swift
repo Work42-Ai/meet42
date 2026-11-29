@@ -738,12 +738,11 @@ private final class RecordingMeetingAgent: WidgetBackgroundAgent {
         }
     }
 
-    /// True when any of the four permissions Work42 holds for meet42 is not granted, or the `meet42` command line can't be run.
+    /// True when any of the four permissions Work42 holds for meet42 is not granted.
     private static func setupNeeded(_ services: WidgetBackgroundServices) async -> Bool {
         for permission in PluginPermission.allCases {
             guard let status = try? await services.permissions.status(permission), status == .granted else { return true }
         }
-        guard let located = try? await services.shell.run(command: "command -v meet42"), located.exitCode == 0 else { return true }
         return false
     }
 }

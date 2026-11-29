@@ -8,7 +8,7 @@
 
 import Foundation
 
-let meet42Version = "2.0.5"
+let meet42Version = "2.1.0"
 
 let argv = CommandLine.arguments
 let command = argv.count > 1 ? argv[1] : "help"

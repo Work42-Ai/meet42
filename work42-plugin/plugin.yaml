@@ -1,6 +1,6 @@
 manifest_version: 2
 name: meet42
-version: 2.0.5
+version: 2.1.0
 description: >
   The meeting vertical, extracted from work42 into a first-party plugin
   (meet42-plugin-conversion, M2). Provides the `meeting` workflow (Prepare for
@@ -14,8 +14,8 @@ description: >
   links a new session to its calendar event. The plugin runs in its own extension process and
   holds no privacy permission: Work42 holds the microphone, system-audio, calendar and
   speech-recognition permissions and records, transcribes and reads the calendars for it
-  (SDK 3.3.0 services). The standalone meet42 tool (github.com/Work42-Ai/meet42) keeps the
-  calendar copy and the recordings readable by agents; this plugin is UI + orchestration.
+  (SDK 3.3.0 services). Agents read the event and the recording through the plugin's
+  `calendar` and `recordings` tools; this plugin is UI + orchestration.
 author: work42
 sdk_version: 3.5.1
 runtime: extension
@@ -33,9 +33,8 @@ permissions:
   - name: speech-recognition
     reason: Turns meeting audio into text on this Mac.
   - name: run-commands
-    reason: Runs the meet42 command-line tool that keeps the calendar copy and the recordings readable, until meet42 no longer needs it.
+    reason: Runs the meet42 helper that keeps the calendar copy and the recordings readable, until meet42 no longer needs it.
 requires: []
-global_skills: meet42-setup
 notification_types:
   - id: meeting-detected
     title: Meeting detected

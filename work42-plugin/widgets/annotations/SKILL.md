@@ -15,13 +15,6 @@ agent can read it. Reloads on external change (the agent or meet42 writing a
 note) only when the editor is unfocused and has no unsaved local edits, so it
 never clobbers in-flight typing. Shows a placeholder when empty.
 
-## Prerequisites
-
-meet42 is a separate command-line tool (github.com/Work42-Ai/meet42), not part of the Work42 app. Before relying
-on this, check `command -v meet42`: it must print a path. If it prints nothing, or a meet42 command fails
-because the tool is missing, ask the user whether to install it (never install it without their yes); if they
-agree, follow the `meet42-setup` skill, which checks the command line and the permissions Work42 holds for meet42.
-
 ## Session file
 
 | File | Access | Description |

@@ -92,12 +92,6 @@ enum PermissionPresentation {
     static func isReady(_ rows: [PermissionRow]) -> Bool { rows.allSatisfy { $0.status == .granted } }
 }
 
-/// The installed `meet42` command line, when there is one.
-struct Meet42CLIInfo: Equatable {
-    var version: String?
-    var directory: String
-}
-
 @MainActor
 @Observable
 final class PermissionsModel {
@@ -108,9 +102,6 @@ final class PermissionsModel {
     }
 
     var phase: Phase = .loading
-    /// The command line, or nil when it is not installed.
-    var cli: Meet42CLIInfo?
-    var cliChecked = false
     var busy: Set<PluginPermission> = []
     /// What Work42 said about the last Grant press that did not end in a grant, by row.
     var notices: [PluginPermission: String] = [:]
@@ -124,9 +115,8 @@ final class PermissionsModel {
 
     private var permissionsAPI: (any WidgetPermissionService)? { permissionService ?? services?.permissions }
 
-    /// Reads the four statuses. The command line is looked for the first time and when `recheckCLI` is set (the person pressed
-    /// Check again), not on every poll: it costs a process.
-    func refresh(recheckCLI: Bool = false) async {
+    /// Reads the four statuses.
+    func refresh() async {
         guard let permissions = permissionsAPI else { return }
         var rows: [PermissionRow] = []
         for info in PermissionInfo.all {
@@ -138,23 +128,6 @@ final class PermissionsModel {
             }
         }
         phase = .ready(rows)
-        if recheckCLI || !cliChecked { await refreshCLI() }
-    }
-
-    private func refreshCLI() async {
-        guard let services else { return }
-        defer { cliChecked = true }
-        guard let located = try? await services.shell.run(command: "command -v meet42"), located.exitCode == 0,
-              !located.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            cli = nil
-            return
-        }
-        let path = located.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        var version: String?
-        if let result = try? await services.shell.run(command: "meet42 --version"), result.exitCode == 0 {
-            version = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "meet42 v", with: "")
-        }
-        cli = Meet42CLIInfo(version: version, directory: (path as NSString).deletingLastPathComponent)
     }
 
     func request(_ permission: PluginPermission) async {
@@ -252,7 +225,9 @@ private struct ReadyView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DT.s12) {
-                meta
+                Text(PermissionPresentation.summary(rows))
+                    .font(.system(size: DT.f10))
+                    .foregroundStyle(.secondary)
                 VStack(spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Divider().opacity(0.4) }
@@ -264,47 +239,12 @@ private struct ReadyView: View {
                 Text("Work42 holds these for meet42. System Settings lists them under Work42.")
                     .font(.system(size: DT.f9))
                     .foregroundStyle(.tertiary)
-                if model.cliChecked && model.cli == nil { missingCLI }
             }
             .padding(.horizontal, DT.s16)
             .padding(.bottom, DT.s16)
         }
     }
 
-    private var meta: some View {
-        HStack(spacing: 6) {
-            Text(PermissionPresentation.summary(rows))
-                .font(.system(size: DT.f10))
-                .foregroundStyle(.secondary)
-            if let cli = model.cli {
-                if let version = cli.version { chip("meet42 \(version)") }
-                chip(cli.directory.replacingOccurrences(of: RealHome.path, with: "~"))
-            }
-        }
-    }
-
-    private var missingCLI: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("The meet42 command line isn\u{2019}t installed")
-                .font(.system(size: DT.f10, weight: .semibold))
-            Text("Agents read your calendar and recordings with it. Ask the agent in a session to set up meet42.")
-                .font(.system(size: DT.f9))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(DT.s12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: DT.rCard, style: .continuous).fill(DT.chipFill))
-    }
-
-    private func chip(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10.5, design: .monospaced))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .glassPillSurface()
-            .lineLimit(1)
-    }
 }
 
 private struct PermissionRowView: View {
@@ -376,7 +316,7 @@ private struct FailedView: View {
             Image(systemName: "exclamationmark.triangle").font(.system(size: 20)).foregroundStyle(DT.amber)
             Text("Couldn\u{2019}t read the permissions").font(.system(size: DT.f12, weight: .semibold))
             Text(message).font(.system(size: DT.f9)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button("Try again") { Task { await model.refresh(recheckCLI: true) } }.glassPlainCapsule()
+            Button("Try again") { Task { await model.refresh() } }.glassPlainCapsule()
         }
         .padding(DT.s20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

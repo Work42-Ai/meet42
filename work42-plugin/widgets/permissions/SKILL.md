@@ -29,16 +29,7 @@ macOS asks only once per permission, so a denied one is switched on in System Se
 The tile re-checks every few seconds while it is on screen (the extension is never told when Work42 comes back to the
 front), so a switch flipped in System Settings shows up on its own.
 
-Under the rows the tile says which `meet42` command line is installed, or that it is not. The command line is still what
-agents read the calendar and the recordings with (`meet42 list`, `meet42 transcript`, …). If it is missing, ask the agent in any
-session to set meet42 up: it follows the `meet42-setup` skill.
+The tile says nothing about a command line: it shows the permissions only, read through Work42's permissions service.
 
 The "meet42 needs setup" header label (from the Recording widget) links to this widget (`meet42://widget/permissions`),
-so clicking it reveals the permissions. It shows while any permission is not granted or the command line is missing.
-
-## Prerequisites
-
-The `meet42` command line is a separate tool (github.com/Work42-Ai/meet42), not part of the Work42 app. Before relying
-on it, check `command -v meet42`: it must print a path. If it prints nothing, or a meet42 command fails
-because the tool is missing, ask the user whether to install it (never install it without their yes); if they
-agree, follow the `meet42-setup` skill.
+so clicking it reveals the permissions. It shows while any permission is not granted.
