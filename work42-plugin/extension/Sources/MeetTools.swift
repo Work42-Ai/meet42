@@ -39,6 +39,8 @@ nonisolated struct MeetEventSummary: Codable, Sendable, Equatable {
     var end: String
     var allDay: Bool
     var calendar: String?
+    var calendarId: String?
+    var calendarColor: String?
     var source: String?
     var status: String?
     var location: String?
@@ -49,6 +51,8 @@ nonisolated struct MeetEventSummary: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, start, end, calendar, source, status, location, organizer, url, notes, attendees
+        case calendarId = "calendar_id"
+        case calendarColor = "calendar_color"
         case allDay = "all_day"
     }
 
@@ -59,6 +63,8 @@ nonisolated struct MeetEventSummary: Codable, Sendable, Equatable {
         end = Self.iso(event.end)
         allDay = event.isAllDay
         calendar = event.calendar
+        calendarId = event.calendarId
+        calendarColor = event.calendarColor
         source = event.source
         status = event.status
         location = event.location
@@ -170,6 +176,9 @@ nonisolated struct MeetTranscriptAnswer: Codable, Sendable, Equatable {
 
 nonisolated struct MeetEventList: Codable, Sendable, Equatable {
     var events: [MeetEventSummary]
+    var modes: AssistModes? = nil
+    var links: [String: SessionLink]? = nil
+    var sessionTypes: [CalTypeChoice]? = nil
 }
 
 // MARK: - The recordings MCP (the Recording widget)
@@ -263,3 +272,74 @@ enum MeetRecordingTools {
     }
 }
 
+
+nonisolated extension MeetEventSummary {
+    func calendarEvent() throws -> CalendarEvent {
+        guard let startDate = ISO8601DateFormatter().date(from: start), let endDate = ISO8601DateFormatter().date(from: end) else {
+            throw PluginToolFailure(code: "bad_output", message: "The Mac returned an invalid event date.")
+        }
+        return CalendarEvent(id: id, title: title, start: startDate, end: endDate, isAllDay: allDay,
+            location: location, notes: notes, attendees: attendees.compactMap { $0.name ?? $0.email }, calendar: calendar,
+            calendarId: calendarId, calendarColor: calendarColor, source: source, organizer: organizer,
+            attendeeDetails: attendees.map { CalendarAttendee(name: $0.name, email: $0.email, status: $0.status,
+                isOrganizer: $0.isOrganizer, isCurrentUser: $0.isCurrentUser) }, status: status, url: url)
+    }
+}
+
+extension CalendarWidget: Work42WidgetMCPs {
+    var mcpTools: [PluginMCPTools] {
+        let readers = EventSessionType().mcpTools[0].tools
+        return [PluginMCPTools(id: "calendar", tools: readers + [
+            PluginTool(id: "open_event_session", description: "Opens or creates the Work42 session for a calendar event on the Mac.",
+                       input: .object(["id": .string("Calendar occurrence id"), "title": .string("Session title")]), changesData: true) { args, context in
+                let id = try args.string("id")
+                let event = try await EventSessionType.event(of: context.services, eventID: id).calendarEvent()
+                let key = MeetEventKey.composite(for: event)
+                let type = PluginStore.shared.modes().effectiveType(eventId: key, calendarId: event.calendarId ?? "")
+                try await context.services.intents.execute(id: "session.open", params: [
+                    "typeId": .string(type), "name": .string(try args.string("title")), "args": .object(["event_id": .string(key)])])
+                return try .structured(WidgetJSONValue.object(["ok": .bool(true)]))
+            },
+            PluginTool(id: "cancel_event_schedule", description: "Cancels automatic session creation for an event opened manually.",
+                       input: .object(["id": .string("Calendar occurrence id")]), changesData: true) { args, context in
+                _ = try await context.services.tools.call(server: "work42-session", tool: "schedule_cancel",
+                    arguments: ["key": .string("mtg:" + (try args.string("id")))], session: nil)
+                return try .structured(WidgetJSONValue.object(["ok": .bool(true)]))
+            },
+            PluginTool(id: "set_preference", description: "Sets a calendar or event assistance mode or session type on the Mac.",
+                       input: .object([
+                        "scope": .oneOf(["calendar", "event"], "What the id names"),
+                        "id": .string("Calendar or occurrence id"),
+                        "kind": .oneOf(["mode", "type"], "Preference to change"),
+                        "value": .string("Mode (view_only, assisted, ai_scheduled) or session type; omit to reset the type").optional,
+                       ]), changesData: true) { args, _ in
+                try .structured(try MeetCalendarPreferences.set(args, store: .shared))
+            }
+        ])]
+    }
+}
+
+nonisolated enum MeetCalendarPreferences {
+    static func set(_ args: PluginToolArguments, store: PluginStore) throws -> AssistModes {
+        let scope = try args.string("scope")
+        let id = try args.string("id")
+        let kind = try args.string("kind")
+        let value = try args.optionalString("value")
+        guard ["calendar", "event"].contains(scope), !id.isEmpty else {
+            throw PluginToolFailure(code: "invalid_arguments", message: "Pass a calendar or event id.")
+        }
+        switch kind {
+        case "mode":
+            guard let value, let mode = CalMode(rawValue: value) else {
+                throw PluginToolFailure(code: "invalid_arguments", message: "Unknown assistance mode.")
+            }
+            if scope == "calendar" { try store.setCalendarMode(mode, for: id) }
+            else { try store.setEventMode(mode, for: id) }
+        case "type":
+            if scope == "calendar" { try store.setCalendarType(value, for: id) }
+            else { try store.setEventType(value, for: id) }
+        default: throw PluginToolFailure(code: "invalid_arguments", message: "Unknown preference kind.")
+        }
+        return store.modes()
+    }
+}
