@@ -49,9 +49,8 @@ private let meetingRecordingPurpleLight = Color(red: 0xC4 / 255, green: 0xB5 / 2
 // MARK: - RecordingLine (local Flow42Core.RecordingStore mirror)
 
 /// Local reimplementation of `Flow42Core.RecordingStore.RecordingLine`.
-/// Parses the exact `conversation.jsonl` shape meet42's engine writes
-/// (`Meet42Capture/MeetingRecordingionEngine.swift` — `ConversationLine` +
-/// `SystemEventLine`): a speaker line
+/// Parses the exact `conversation.jsonl` shape `ConversationWriter`
+/// (MeetingRecorder.swift) writes, and older recordings kept: a speaker line
 ///   { "ts", "speaker": "You"|"Them", "text", "lineId", "speakerLabel"?, … }
 /// or a system-event line (missing-`type` ⇒ speaker line, for back-compat)
 ///   { "ts", "type": "system_event", "event", "image"?, "app"?, "bundle_id"?,
