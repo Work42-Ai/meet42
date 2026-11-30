@@ -63,6 +63,7 @@ enum PermissionPresentation {
         case .notAsked: "Not asked"
         case .denied: "Denied"
         case .notDeclared: "Not declared"
+        case .unsupported: "Not available"
         @unknown default: "Unknown"
         }
     }
@@ -71,7 +72,7 @@ enum PermissionPresentation {
         switch status {
         case .granted: .good
         case .denied: .bad
-        case .notDeclared: .warn
+        case .notDeclared, .unsupported: .warn
         case .notAsked: .neutral
         @unknown default: .neutral
         }

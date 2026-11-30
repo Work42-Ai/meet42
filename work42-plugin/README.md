@@ -21,7 +21,7 @@ recording through the plugin's `calendar` and `recordings` MCP tools.
 
 ## Building
 
-The plugin runs in its own extension process (`runtime: extension`, `sdk_version: 3.6.0`): `work42 plugin build` compiles
+The plugin runs in its own extension process (`runtime: extension`, `sdk_version: 3.7.0`): `work42 plugin build` compiles
 `extension/Sources/*.swift` (the five widgets, the `MeetingRecorder`, the onCreate hook and the extension's `@main`) into a
 sandboxed ExtensionKit extension, and `work42 plugin package` signs and zips it. The extension holds no privacy permission:
 recording, transcribing and reading the calendars go through Work42's `services.audio`, `services.speech` and

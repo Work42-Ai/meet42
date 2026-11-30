@@ -46,6 +46,13 @@ struct PermissionsModelTests {
         return model
     }
 
+    @Test("a permission macOS cannot grant here reads Not available, in amber, and opens Settings")
+    func unsupportedStatus() {
+        #expect(PermissionPresentation.pillText(.unsupported) == "Not available")
+        #expect(PermissionPresentation.tone(.unsupported) == .warn)
+        #expect(PermissionPresentation.action(.unsupported) == .openSettings)
+    }
+
     @Test("a question nobody answers frees the Grant button after the bound, and says why")
     func hungRequestFreesTheButton() async {
         let permissions = ScriptedPermissions(.hangs)
