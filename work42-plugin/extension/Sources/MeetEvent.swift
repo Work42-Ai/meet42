@@ -166,7 +166,7 @@ enum MeetEventLoader {
 
     /// An error as a person reads it: the service's own message (`WidgetServiceError` names what is missing), else `fallback`.
     static func describe(_ error: any Error, fallback: String) -> String {
-        let detail = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        let detail = ((error as? any LocalizedError)?.errorDescription ?? error.localizedDescription)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return detail.isEmpty ? fallback : detail
     }
