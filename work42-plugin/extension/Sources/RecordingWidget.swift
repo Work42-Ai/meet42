@@ -1010,7 +1010,6 @@ final class RecordingWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgro
     var pillMetadata: WidgetPillMetadata {
         WidgetPillMetadata(
             // The Event accessory's size (EventSessionAccessory.initialSize).
-            preferredSize: WidgetMinSize(width: 412, height: 108),
             title: title,
             icon: icon
         )

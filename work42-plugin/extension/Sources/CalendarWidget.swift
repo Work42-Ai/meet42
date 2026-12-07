@@ -2885,7 +2885,6 @@ final class CalendarWidget: Work42Widget, Work42WidgetPill, Work42WidgetBackgrou
             // until the live onPreferenceChange resize catches up.
             // SettingUpPillView reports its own (narrower) size, and the
             // host panel live-resizes between the two automatically.
-            preferredSize: WidgetMinSize(width: 412, height: 108),
             title: title,
             icon: icon
         )

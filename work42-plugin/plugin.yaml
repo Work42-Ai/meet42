@@ -1,6 +1,6 @@
 manifest_version: 2
 name: meet42
-version: 2.4.0
+version: 2.5.0
 description: >
   The meeting vertical, extracted from work42 into a first-party plugin
   (meet42-plugin-conversion, M2). Provides the `meeting` workflow (Prepare for
@@ -18,7 +18,7 @@ description: >
   (SDK 3.6.0). Agents read the event and the recording through the plugin's
   `calendar` and `recordings` tools; this plugin is UI + orchestration.
 author: work42
-sdk_version: 3.7.0
+sdk_version: 4.0.0
 runtime: extension
 extension_bundle_id: com.work42.meet42.extension
 file_access:

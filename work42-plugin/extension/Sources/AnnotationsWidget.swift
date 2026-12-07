@@ -40,7 +40,6 @@ final class AnnotationsWidget: Work42Widget, Work42WidgetPill {
 
     var pillMetadata: WidgetPillMetadata {
         WidgetPillMetadata(
-            preferredSize: WidgetMinSize(width: 320, height: 220),
             title: title,
             icon: icon
         )
