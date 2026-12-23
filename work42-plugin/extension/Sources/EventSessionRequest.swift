@@ -30,4 +30,33 @@ nonisolated enum EventSessionRequest {
         }
         return claim
     }
+
+    /// A call's session for an event: the one it already has, the one another path is creating right now (waited for), or one
+    /// created here under the claim. `create` returns the new session's id (nil: it could not be created). Never two creates for the
+    /// same occurrence, whether the other asker is the scheduled start, the button, or a second detection of the same call.
+    static func sessionForCall(
+        eventId: String, store: PluginStore, now: Date = Date(), waits: Int = 60, pause: Duration = .milliseconds(500),
+        isolation: isolated (any Actor)? = #isolation, create: () async throws -> String?
+    ) async throws -> (sessionId: String, created: Bool) {
+        switch try store.claimCreate(eventId: eventId, now: now) {
+        case .linked(let sessionId):
+            return (sessionId, false)
+        case .claimed:
+            do {
+                guard let sessionId = try await create(), !sessionId.isEmpty else { throw EventSessionPending() }
+                // The onCreate hook links it too; this ends the claim even if the hook could not.
+                try? store.linkSession(eventId: eventId, sessionId: sessionId)
+                return (sessionId, true)
+            } catch {
+                try? store.releaseCreate(eventId: eventId)
+                throw error
+            }
+        case .inFlight:
+            for _ in 0..<waits {
+                try await Task.sleep(for: pause)
+                if let sessionId = store.link(for: eventId)?.sessionId, !sessionId.isEmpty { return (sessionId, false) }
+            }
+            throw EventSessionPending()
+        }
+    }
 }
