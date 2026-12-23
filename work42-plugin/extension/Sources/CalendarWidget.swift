@@ -1934,6 +1934,8 @@ struct DetectedMeeting {
     let eventId: String?
     /// The id of a session already minted for this event (YES path), else nil (NO).
     let existingSessionId: String?
+    /// The session type the event's session is created as when it has none yet (`AssistModes.effectiveType`); nil for ad-hoc calls.
+    let eventTypeId: String?
     /// Scheduled bounds when a calendar event matched; nil for ad-hoc calls.
     let scheduledStart: Date?
     let scheduledEnd: Date?
@@ -2180,8 +2182,10 @@ private struct SessionWorkspacePayload: Decodable {
 
 private struct ResolvedAssistedMeeting {
     let event: DetectedEventPayload
-    let sessionId: String
+    /// The event's existing session; nil when the call creates it.
+    let sessionId: String?
     let sessionName: String
+    let typeId: String
 }
 
 // MARK: - DetectorLock
@@ -2422,6 +2426,7 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
             subtitle: subtitle,
             eventId: resolved?.event.id,
             existingSessionId: resolved?.sessionId,
+            eventTypeId: resolved?.typeId,
             scheduledStart: resolved?.event.startsAt,
             scheduledEnd: resolved?.event.endsAt,
             bundleId: bundleId,
@@ -2487,28 +2492,33 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         await NowEvent.resolve(calendar: s.calendar, store: .shared)
     }
 
-    /// A nearby event is eligible only when assistance is active and its
-    /// previously-created session still resolves. Rejected candidates
-    /// contribute no event identity or schedule data to the ad-hoc path.
+    /// The event a call belongs to (`NowEvent.resolve`: window, not canceled / all-day / declined, nearest start) and what the call does
+    /// about its session (`CallSessionPlan`): record into the one it has, create it (once) when the event is assisted, or fall to an
+    /// ad-hoc session when there is no such event. Rejected candidates contribute no event identity or schedule data to the ad-hoc path.
     private func resolveAssistedMeeting(
         _ s: WidgetBackgroundServices
     ) async -> ResolvedAssistedMeeting? {
-        guard let event = await resolveNow(s),
-              PluginStore.shared.modes().effectiveMode(eventId: event.id, calendarId: event.calendarId) == .assisted,
-              let sessionId = event.sessionId, !sessionId.isEmpty,
-              let shown = try? await s.tools.call(
-                  server: "work42-session", tool: "session_show", arguments: [:], session: sessionId),
-              let data = try? JSONEncoder().encode(shown),
-              let identity = try? JSONDecoder().decode(SessionIdentityPayload.self, from: data),
-              identity.id == sessionId,
-              !identity.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return nil }
-
-        return ResolvedAssistedMeeting(
-            event: event,
-            sessionId: sessionId,
-            sessionName: identity.name
-        )
+        guard let event = await resolveNow(s) else { return nil }
+        let modes = PluginStore.shared.modes()
+        let typeId = modes.effectiveType(eventId: event.id, calendarId: event.calendarId)
+        switch CallSessionPlan.decide(event: event, modes: modes) {
+        case .adHoc:
+            return nil
+        case .createForEvent:
+            // Named as the button and the scheduled start name it, so every path derives the same session id.
+            return ResolvedAssistedMeeting(
+                event: event, sessionId: nil,
+                sessionName: MeetEventKey.sessionTitle(event.title, start: event.startsAt), typeId: typeId)
+        case .existing(let sessionId):
+            guard let shown = try? await s.tools.call(
+                      server: "work42-session", tool: "session_show", arguments: [:], session: sessionId),
+                  let data = try? JSONEncoder().encode(shown),
+                  let identity = try? JSONDecoder().decode(SessionIdentityPayload.self, from: data),
+                  identity.id == sessionId,
+                  !identity.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
+            return ResolvedAssistedMeeting(event: event, sessionId: sessionId, sessionName: identity.name, typeId: typeId)
+        }
     }
 
     // MARK: (c) Start sequence — RECORD FIRST, session comes after
@@ -2557,6 +2567,29 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
                     return
                 }
                 sessionId = existing
+            } else if let eventId = meeting.eventId {
+                // A call during an assisted event with no session yet: the event's session, created once through the claim the
+                // button and the scheduled start share (or the one they made meanwhile), never an ad-hoc one.
+                do {
+                    let resolved = try await EventSessionRequest.sessionForCall(eventId: eventId, store: .shared) {
+                        await Self.mintEventSession(
+                            name: meeting.sessionName, eventId: eventId, storage: metadata, tools: s.tools,
+                            type: meeting.eventTypeId ?? "event")?.sessionId
+                    }
+                    if !resolved.created {
+                        guard await Self.seedExistingSession(resolved.sessionId, metadata: metadata, tools: s.tools) else {
+                            await MeetingRecorder.shared.stop(dir: recording.dir, by: "calendar")
+                            self.showFailure(meeting, message: "Couldn't prepare the session")
+                            return
+                        }
+                    }
+                    sessionId = resolved.sessionId
+                } catch {
+                    Meet42Trace.log("detect", "start-aborted", ["callId": callId, "reason": "event-session-failed"])
+                    await MeetingRecorder.shared.stop(dir: recording.dir, by: "calendar")
+                    self.showFailure(meeting, message: "Couldn't create the session")
+                    return
+                }
             } else {
                 guard let started = await Self.mintEventSession(
                     name: meeting.sessionName, eventId: meeting.eventId, storage: metadata, tools: s.tools
@@ -2597,12 +2630,12 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
     /// Mint a fresh event session without selecting it, with the `session_start` tool.
     static func mintEventSession(
         name: String, eventId: String?, storage: [(key: String, value: String)],
-        tools: any WidgetToolService
+        tools: any WidgetToolService, type: String = "event"
     ) async -> SessionStartResult? {
         var seeds: [String: WidgetJSONValue] = [:]
         for item in storage { seeds[item.key] = .string(item.value) }
         var arguments: [String: WidgetJSONValue] = [
-            "type": .string("event"), "name": .string(name),
+            "type": .string(type), "name": .string(name),
             "storage": .object(seeds), "background": .bool(true),
         ]
         if let eventId { arguments["args"] = .object(["event_id": .string(eventId)]) }
@@ -2658,6 +2691,7 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
             subtitle: meeting.subtitle,
             eventId: meeting.eventId,
             existingSessionId: meeting.existingSessionId,
+            eventTypeId: meeting.eventTypeId,
             scheduledStart: meeting.scheduledStart,
             scheduledEnd: meeting.scheduledEnd,
             bundleId: meeting.bundleId,

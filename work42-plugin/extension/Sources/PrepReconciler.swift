@@ -93,6 +93,27 @@ enum PrepReconciler {
     }
 }
 
+extension CalEvent {
+    /// The person's own answer to the invitation is "declined".
+    var declinedByMe: Bool { attendees.contains { $0.isCurrentUser && $0.status == .declined } }
+}
+
+/// What a detected call does about the session, decided from the event it belongs to.
+enum CallSessionPlan: Equatable {
+    /// No event, or one that has no session and is not assisted: the call gets an ad-hoc session.
+    case adHoc
+    /// The event already has this session (in any assist mode): the call is recorded into it.
+    case existing(sessionId: String)
+    /// An assisted event with no session yet: the call creates the event's session (once, through the claim).
+    case createForEvent
+
+    static func decide(event: NowEvent?, modes: AssistModes) -> CallSessionPlan {
+        guard let event else { return .adHoc }
+        if let sessionId = event.sessionId, !sessionId.isEmpty { return .existing(sessionId: sessionId) }
+        return modes.effectiveMode(eventId: event.id, calendarId: event.calendarId) == .assisted ? .createForEvent : .adHoc
+    }
+}
+
 /// An event a call can be attached to: what mic detection needs of it.
 struct NowEvent: Equatable {
     let id: String
@@ -111,13 +132,22 @@ struct NowEvent: Equatable {
     static let lookBehind: TimeInterval = 12 * 3600
     static let lookAhead: TimeInterval = 3600
 
-    /// The current meeting (its window, from five minutes before the start to the end, holds `now`), else the one starting within the
-    /// next five minutes. Canceled events never count; the soonest wins.
+    /// The meeting a call belongs to. A candidate is an event whose window (five minutes before its start to its end) holds `now` and
+    /// that is not canceled, not all-day and not declined by the person. Of several, the one whose start is NEAREST to `now` wins
+    /// (an earlier meeting that ran over loses to the one that is just starting); equal distances go to the earlier start, then the
+    /// smaller id, so two overlapping events always give the same answer.
     static func resolve(events: [CalEvent], links: [String: SessionLink], now: Date) -> NowEvent? {
-        let candidates = events.filter { $0.status != .canceled }.sorted { $0.startsAt < $1.startsAt }
-        let current = candidates.first { $0.startsAt.addingTimeInterval(-imminentWindow) <= now && now <= $0.endsAt }
-        let imminent = candidates.first { $0.startsAt > now && $0.startsAt <= now.addingTimeInterval(imminentWindow) }
-        guard let chosen = current ?? imminent else { return nil }
+        let candidates = events.filter {
+            $0.status != .canceled && !$0.allDay && !$0.declinedByMe
+                && $0.startsAt.addingTimeInterval(-imminentWindow) <= now && now <= $0.endsAt
+        }
+        let chosen = candidates.min { a, b in
+            let (da, db) = (abs(a.startsAt.timeIntervalSince(now)), abs(b.startsAt.timeIntervalSince(now)))
+            if da != db { return da < db }
+            if a.startsAt != b.startsAt { return a.startsAt < b.startsAt }
+            return a.id < b.id
+        }
+        guard let chosen else { return nil }
         let link = links[chosen.id]
         return NowEvent(id: chosen.id, calendarId: chosen.calendarId, title: chosen.title, startsAt: chosen.startsAt,
                         endsAt: chosen.endsAt, source: chosen.source.rawValue,

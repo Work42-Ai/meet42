@@ -529,9 +529,9 @@ struct NowEventTests {
         #expect(resolve([calendarEvent("starting", in: 4)]) != nil)
         #expect(resolve([calendarEvent("later", in: 6)]) == nil)
         #expect(resolve([calendarEvent("over", in: -40, lasting: 30)]) == nil)
-        // A meeting's window opens five minutes before its start, and the soonest start wins.
+        // A meeting's window opens five minutes before its start, and the start nearest to now wins (WOR-1082).
         let both = resolve([calendarEvent("next", in: 3), calendarEvent("on", in: -5, lasting: 20), calendarEvent("longer", in: -30, lasting: 60)])
-        #expect(both?.id == MeetEventKey.composite(for: calendarEvent("longer", in: -30)))
+        #expect(both?.id == MeetEventKey.composite(for: calendarEvent("next", in: 3)))
     }
 
     @Test("a canceled meeting is never picked")
