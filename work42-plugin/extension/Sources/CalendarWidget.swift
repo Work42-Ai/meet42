@@ -2312,8 +2312,25 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
             DetectorLock.release()
             ownsDetectorLock = false
         }
+        // The meetings this agent kept running in the background are let go of with it (Work42 would drop them at their end anyway).
+        if let holder {
+            self.holder = nil
+            Task { await holder.releaseAll() }
+        }
         services = nil
         handledCalls.removeAll()
+    }
+
+    /// The meeting sessions kept running in the background (`MeetBackgroundHolds`). Created with the first reconcile cycle.
+    @ObservationIgnored private var holder: MeetBackgroundHolder?
+
+    private func backgroundHolder(_ s: WidgetBackgroundServices) -> MeetBackgroundHolder {
+        if let holder { return holder }
+        let made = MeetBackgroundHolder { tool, arguments in
+            (try? await s.tools.call(server: "work42-session", tool: tool, arguments: arguments, session: nil)) != nil
+        }
+        holder = made
+        return made
     }
 
     /// Spawn the watch loop and start the reconciler — only ever called while
@@ -2669,7 +2686,10 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
         // default → view_only) and its session links. A calendar that cannot be read skips the cycle, and the trace says why.
         let entries: [PrepEntry]
         do {
-            entries = try await PrepReconciler.entries(calendar: s.calendar, store: .shared)
+            // One calendar read serves both: the sessions to schedule, and the sessions Work42 should keep running (below).
+            let events = try await PrepReconciler.events(calendar: s.calendar, store: .shared)
+            entries = PrepReconciler.plan(events: events, modes: PluginStore.shared.modes())
+            await backgroundHolder(s).sync(plan: MeetBackgroundHolds.plan(events: events, now: Date()))
         } catch {
             Meet42Trace.log("reconcile", "calendar-unavailable", ["error": String(describing: error)])
             return

@@ -44,10 +44,15 @@ enum PrepReconciler {
     /// Reads the next 30 days of events from the calendar service and the modes and links from the store, and plans from them.
     /// Throws what the calendar service throws (a host without it, or Calendar access not granted), so the caller can name it.
     static func entries(calendar: any WidgetCalendarService, store: PluginStore, now: Date = Date()) async throws -> [PrepEntry] {
+        plan(events: try await events(calendar: calendar, store: store, now: now), modes: store.modes())
+    }
+
+    /// The next 30 days of events, each with the session this plugin recorded for it. One read serves both the sessions to schedule
+    /// (`plan`) and the sessions to keep running (`MeetBackgroundHolds.plan`).
+    static func events(calendar: any WidgetCalendarService, store: PluginStore, now: Date = Date()) async throws -> [CalEvent] {
         let found = try await calendar.events(from: now, to: now.addingTimeInterval(lookAhead))
         let links = store.allLinks()
-        let events = found.map { CalEvent(calendar: $0, link: links[MeetEventKey.composite(for: $0)]) }
-        return plan(events: events, modes: store.modes())
+        return found.map { CalEvent(calendar: $0, link: links[MeetEventKey.composite(for: $0)]) }
     }
 }
 
