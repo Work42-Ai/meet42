@@ -109,36 +109,34 @@ final class EventDetailsLabelAgent: WidgetBackgroundAgent {
 
     private(set) var headerLabels: [WidgetHeaderLabel] = []
 
-    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var ticker: MeetAccessoryTicker?
 
+    /// Driven by the event's own times (`MeetAccessoryTicker`): one timer for the next change of the text, a reload when the
+    /// calendars change, nothing while the event is all-day, ended or unlinked. It runs whether or not the session was opened.
     func start(services: WidgetBackgroundServices) {
-        task?.cancel()
-        task = Task { [weak self] in
-            var event: MeetEvent?
-            var lastLoad = Date.distantPast
-            while !Task.isCancelled {
-                if Date().timeIntervalSince(lastLoad) >= 60 {
-                    if case .loaded(let loaded) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage) {
-                        event = loaded
-                    } else {
-                        event = nil
-                    }
-                    lastLoad = Date()
+        ticker?.stop()
+        let ticker = MeetAccessoryTicker(
+            load: {
+                if case .loaded(let loaded) = await MeetEventLoader.load(calendar: services.calendar, storage: services.storage) {
+                    return loaded
                 }
-                self?.update(event)
-                try? await Task.sleep(for: .seconds(30))
-            }
-        }
+                return nil
+            },
+            changes: { services.calendar.changes() },
+            update: { [weak self] event, now in self?.update(event, now: now) }
+        )
+        self.ticker = ticker
+        ticker.start()
     }
 
     func stop() {
-        task?.cancel()
-        task = nil
+        ticker?.stop()
+        ticker = nil
     }
 
-    private func update(_ event: MeetEvent?) {
+    private func update(_ event: MeetEvent?, now: Date) {
         var labels: [WidgetHeaderLabel] = []
-        if let event, let item = MeetTimeLabel.label(for: event) {
+        if let event, let item = MeetTimeLabel.label(for: event, now: now) {
             labels.append(WidgetHeaderLabel(text: item.text, systemIcon: "clock", tint: item.tint, url: eventLink))
         }
         if let event, let text = Self.guestsText(event.attendees) {

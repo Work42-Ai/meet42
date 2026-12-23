@@ -1417,19 +1417,25 @@ private struct RecordingAccessory: View {
     }
 
     private var activeRow: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let schedule = scheduleState(at: context.date)
-            HStack(spacing: 8) {
+        HStack(spacing: 8) {
+            // The label changes once a minute, so it is redrawn then (the stop button's own timeline ticks the seconds).
+            TimelineView(scheduleTimeline) { context in
+                let schedule = scheduleState(at: context.date)
                 Text(schedule.label)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(schedule.labelColor)
                     .lineLimit(1)
-                Spacer(minLength: 4)
-                openSessionButton
-                stopControl
             }
-            .frame(height: 32)
+            Spacer(minLength: 4)
+            openSessionButton
+            stopControl
         }
+        .frame(height: 32)
+    }
+
+    /// Redraws only when the schedule text can change (`MeetAccessoryClock`): a minute at most, never every second.
+    private var scheduleTimeline: MeetScheduleTimeline {
+        MeetScheduleTimeline(start: model.scheduledStart, end: model.scheduledEnd)
     }
 
     private var promptRow: some View {
@@ -1464,7 +1470,7 @@ private struct RecordingAccessory: View {
     }
 
     private var scheduleBar: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        TimelineView(scheduleTimeline) { context in
             let schedule = scheduleState(at: context.date)
             ZStack(alignment: .leading) {
                 Rectangle().fill(Color.white.opacity(0.08))
