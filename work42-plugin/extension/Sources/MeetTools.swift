@@ -296,8 +296,9 @@ extension CalendarWidget: Work42WidgetMCPs {
                 let event = try await EventSessionType.event(of: context.services, eventID: id).calendarEvent()
                 let key = MeetEventKey.composite(for: event)
                 let type = PluginStore.shared.modes().effectiveType(eventId: key, calendarId: event.calendarId ?? "")
+                let name = MeetEventKey.sessionTitle(try args.string("title"), start: event.start)
                 try await context.services.intents.execute(id: "session.open", params: [
-                    "typeId": .string(type), "name": .string(try args.string("title")), "args": .object(["event_id": .string(key)])])
+                    "typeId": .string(type), "name": .string(name), "args": .object(["event_id": .string(key)])])
                 return try .structured(WidgetJSONValue.object(["ok": .bool(true)]))
             },
             PluginTool(id: "cancel_event_schedule", description: "Cancels automatic session creation for an event opened manually.",
