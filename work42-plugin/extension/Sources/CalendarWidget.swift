@@ -291,9 +291,11 @@ final class MeetCalendarStore {
             return
         }
         let typeId = events.first { $0.id == eventId }.map(effectiveType(for:)) ?? eventTypes[eventId] ?? "event"
+        // The occurrence start makes the title (and so the session id) unique per occurrence of a repeated event.
+        let name = MeetEventKey.start(fromComposite: eventId).map { MeetEventKey.sessionTitle(title, start: $0) } ?? title
         try await services.intents.execute(id: "session.open", params: [
             "typeId": .string(typeId),
-            "name": .string(title),
+            "name": .string(name),
             "args": .object(["event_id": .string(eventId)]),
         ])
     }

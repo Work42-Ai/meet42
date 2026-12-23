@@ -42,6 +42,27 @@ nonisolated enum MeetEventKey {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.string(from: date)
     }
+
+    /// The occurrence start inside a composite id, or nil when the id has none (the host id may itself contain `:`).
+    static func start(fromComposite id: String) -> Date? {
+        guard let range = id.range(of: #"\d{4}-\d{2}-\d{2}T[^ ]*$"#, options: .regularExpression) else { return nil }
+        let text = String(id[range])
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+    }
+
+    /// `<title> · yyyy-MM-dd HH:mm` in the user's local time. The session id is a hash of the title, so the
+    /// occurrence start in the title gives each occurrence of a repeated event its own session. A title that
+    /// already ends with that stamp is returned as it is, so a retry never stacks a second one.
+    static func sessionTitle(_ title: String, start: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let suffix = " · " + formatter.string(from: start)
+        return title.hasSuffix(suffix) ? title : title + suffix
+    }
 }
 
 // MARK: - Records
