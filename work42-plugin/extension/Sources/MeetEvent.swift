@@ -398,25 +398,21 @@ enum MeetTimeLabel {
     /// The header label text and tint for an event at `now`, or nil when there is nothing to say yet.
     /// "Starts in N min" (from 60 minutes before), "Live · N min left", "Ended h:mm".
     static func label(for event: MeetEvent, now: Date = Date()) -> (text: String, tint: WidgetHeaderLabelTint)? {
-        if event.allDay { return nil }
-        let untilStart = event.startsAt.timeIntervalSince(now)
-        let untilEnd = event.endsAt.timeIntervalSince(now)
-        if untilEnd <= 0 {
+        switch MeetAccessoryClock.phase(now: now, start: event.startsAt, end: event.endsAt, allDay: event.allDay) {
+        case .hidden:
+            return nil
+        case .ended(let at):
             let f = DateFormatter()
             f.dateFormat = "h:mm a"
-            return ("Ended \(f.string(from: event.endsAt))", .neutral)
+            return ("Ended \(f.string(from: at))", .neutral)
+        case .inProgress(let left):
+            return ("Live \u{00B7} \(minutes(left)) left", .success)
+        case .upcoming(let until):
+            return ("Starts in \(minutes(until))", .accent)
         }
-        if untilStart <= 0 {
-            return ("Live \u{00B7} \(minutes(untilEnd)) left", .success)
-        }
-        if untilStart <= 3600 {
-            return ("Starts in \(minutes(untilStart))", .accent)
-        }
-        return nil
     }
 
-    private static func minutes(_ seconds: TimeInterval) -> String {
-        let m = max(1, Int((seconds / 60).rounded(.up)))
+    private static func minutes(_ m: Int) -> String {
         if m >= 60 { return "\(m / 60) h \(m % 60) min" }
         return "\(m) min"
     }
