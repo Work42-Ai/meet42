@@ -462,7 +462,8 @@ struct PrepReconcilerTests {
         let planned = PrepReconciler.plan(events: events, modes: modes)
         // a: its calendar is assisted. b: view only. c: assisted but already has a session. d: its own override.
         #expect(planned.map(\.eventId) == [a.id, d.id])
-        #expect(planned[0] == PrepEntry(eventId: a.id, key: "mtg:" + a.id, title: "Sync", typeId: "onboarding",
+        #expect(planned[0] == PrepEntry(eventId: a.id, key: "mtg:" + a.id,
+                                        title: MeetEventKey.sessionTitle("Sync", start: a.startsAt), typeId: "onboarding",
                                         at: a.startsAt.addingTimeInterval(-15 * 60)))
         #expect(planned[1].typeId == "review")
     }

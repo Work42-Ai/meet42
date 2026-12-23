@@ -297,8 +297,12 @@ extension CalendarWidget: Work42WidgetMCPs {
                 let key = MeetEventKey.composite(for: event)
                 let type = PluginStore.shared.modes().effectiveType(eventId: key, calendarId: event.calendarId ?? "")
                 let name = MeetEventKey.sessionTitle(try args.string("title"), start: event.start)
-                try await context.services.intents.execute(id: "session.open", params: [
-                    "typeId": .string(type), "name": .string(name), "args": .object(["event_id": .string(key)])])
+                // Same gate as the Mac's button and the scheduled start: one create per occurrence.
+                let claim = try await EventSessionRequest.run(eventId: key, store: .shared) {
+                    try await context.services.intents.execute(id: "session.open", params: [
+                        "typeId": .string(type), "name": .string(name), "args": .object(["event_id": .string(key)])])
+                }
+                if claim == .inFlight { throw PluginToolFailure(code: "in_progress", message: EventSessionPending().localizedDescription) }
                 return try .structured(WidgetJSONValue.object(["ok": .bool(true)]))
             },
             PluginTool(id: "cancel_event_schedule", description: "Cancels automatic session creation for an event opened manually.",

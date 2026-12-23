@@ -72,8 +72,23 @@ nonisolated struct SessionLink: Codable, Equatable, Sendable {
     var sessionDir: String?
     /// ISO 8601, when preparation for the event was started.
     var prepFiredAt: String?
+    /// ISO 8601, when a session for the event was last asked for and has not been linked yet (see `PluginStore.claimCreate`).
+    /// A file written before this field existed decodes it as nil.
+    var createRequestedAt: String?
 
-    var isEmpty: Bool { (sessionId ?? "").isEmpty && (sessionDir ?? "").isEmpty && (prepFiredAt ?? "").isEmpty }
+    var isEmpty: Bool {
+        (sessionId ?? "").isEmpty && (sessionDir ?? "").isEmpty && (prepFiredAt ?? "").isEmpty && (createRequestedAt ?? "").isEmpty
+    }
+}
+
+/// The answer to asking for the right to create an event's session.
+nonisolated enum CreateClaim: Equatable, Sendable {
+    /// Nobody has asked yet (or the last ask went stale): the caller creates the session.
+    case claimed
+    /// Someone asked a moment ago and the session is not linked yet: the caller does not create a second one.
+    case inFlight
+    /// The event already has this session.
+    case linked(sessionId: String)
 }
 
 /// An input device as the picker remembers it between launches.
@@ -257,6 +272,48 @@ nonisolated final class PluginStore: @unchecked Sendable {
             links[eventId] = link
             try writeLinksLocked(links)
         }
+    }
+
+    /// How long an ask for a session holds the event before another path may ask again: long enough for a slow mint (worktrees),
+    /// short enough that a mint that failed is retried.
+    static let createClaimTTL: TimeInterval = 180
+
+    /// The one gate in front of every way a session for `eventId` (the composite id: host event id and occurrence start) gets created.
+    /// It is decided and written under the store's lock BEFORE the create is requested, so two paths asking at once get one
+    /// `.claimed`, and because it is in `links.json` it holds across a restart of the plugin or Work42. The hook's `linkSession`
+    /// ends it (`.linked`); `releaseCreate` ends it early when the create failed.
+    func claimCreate(eventId: String, now: Date = Date()) throws -> CreateClaim {
+        guard !eventId.isEmpty else { throw PluginStoreError.emptyID }
+        return try lockedThrowing {
+            var links = allLinksLocked()
+            var link = links[eventId] ?? SessionLink()
+            if let sessionId = link.sessionId, !sessionId.isEmpty { return .linked(sessionId: sessionId) }
+            if let requested = link.createRequestedAt.flatMap(Self.parseISO),
+               now.timeIntervalSince(requested) < Self.createClaimTTL, requested <= now.addingTimeInterval(60) {
+                return .inFlight
+            }
+            link.createRequestedAt = MeetEventKey.iso(now)
+            links[eventId] = link
+            try writeLinksLocked(links)
+            return .claimed
+        }
+    }
+
+    /// Gives the event's claim back after a create that failed, so the next ask is not held for the whole TTL.
+    func releaseCreate(eventId: String) throws {
+        try lockedThrowing {
+            var links = allLinksLocked()
+            guard var link = links[eventId], link.createRequestedAt != nil else { return }
+            link.createRequestedAt = nil
+            if link.isEmpty { links.removeValue(forKey: eventId) } else { links[eventId] = link }
+            try writeLinksLocked(links)
+        }
+    }
+
+    private static func parseISO(_ text: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text)
     }
 
     /// Notes that preparation for the event started (the time defaults to now).

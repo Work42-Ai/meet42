@@ -35,10 +35,47 @@ enum PrepReconciler {
         events.compactMap { event in
             guard modes.effectiveMode(eventId: event.id, calendarId: event.calendarId) == .assisted else { return nil }
             if let sessionId = event.sessionId, !sessionId.isEmpty { return nil }
-            return PrepEntry(eventId: event.id, key: PrepEntry.key(for: event.id), title: event.title,
+            // The same title the Calendar's button and the iPad tool give this occurrence (`MeetEventKey.sessionTitle`): the
+            // session id is a hash of it, so a scheduled start and a manual one are the same session, not two.
+            return PrepEntry(eventId: event.id, key: PrepEntry.key(for: event.id),
+                             title: MeetEventKey.sessionTitle(event.title, start: event.startsAt),
                              typeId: modes.effectiveType(eventId: event.id, calendarId: event.calendarId),
                              at: event.startsAt.addingTimeInterval(-PrepEntry.lead))
         }
+    }
+
+    /// What one reconcile cycle sends to Work42's scheduler.
+    struct SchedulerSync: Equatable {
+        /// Entries to (re-)add, in plan order.
+        var add: [PrepEntry] = []
+        /// Keys the scheduler should hold after this cycle; every other key this agent added earlier is cancelled.
+        var desired: Set<String> = []
+    }
+
+    /// Entries this close to firing (one cycle is 30 s) take the event's create claim first, so the cycle after them does not
+    /// re-add an entry whose session is being created.
+    static let claimWindow: TimeInterval = 45
+
+    /// Decides the cycle against the store as it is NOW, not as the plan's calendar read saw it: the link is read again, and an
+    /// entry about to fire takes the event's create claim (`PluginStore.claimCreate`, the gate the Calendar's button and the
+    /// iPad tool use too). An event linked since the plan needs no entry; one whose session is being created keeps its entry
+    /// (cancelling would cancel the fire) and is not re-added.
+    static func sync(entries: [PrepEntry], store: PluginStore, now: Date = Date()) -> SchedulerSync {
+        var result = SchedulerSync()
+        for entry in entries {
+            if entry.at <= now.addingTimeInterval(claimWindow) {
+                switch (try? store.claimCreate(eventId: entry.eventId, now: now)) ?? .claimed {
+                case .linked: continue
+                case .inFlight: result.desired.insert(entry.key)
+                case .claimed: result.desired.insert(entry.key); result.add.append(entry)
+                }
+            } else {
+                if let sessionId = store.link(for: entry.eventId)?.sessionId, !sessionId.isEmpty { continue }
+                result.desired.insert(entry.key)
+                result.add.append(entry)
+            }
+        }
+        return result
     }
 
     /// Reads the next 30 days of events from the calendar service and the modes and links from the store, and plans from them.
