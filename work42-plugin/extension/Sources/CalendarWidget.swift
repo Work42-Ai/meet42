@@ -293,11 +293,16 @@ final class MeetCalendarStore {
         let typeId = events.first { $0.id == eventId }.map(effectiveType(for:)) ?? eventTypes[eventId] ?? "event"
         // The occurrence start makes the title (and so the session id) unique per occurrence of a repeated event.
         let name = MeetEventKey.start(fromComposite: eventId).map { MeetEventKey.sessionTitle(title, start: $0) } ?? title
-        try await services.intents.execute(id: "session.open", params: [
-            "typeId": .string(typeId),
-            "name": .string(name),
-            "args": .object(["event_id": .string(eventId)]),
-        ])
+        // The claim is taken first (shared with the scheduled start and the iPad tool): an event whose session is being created,
+        // or has one, does not get a second.
+        let claim = try await EventSessionRequest.run(eventId: eventId, store: plugin) {
+            try await services.intents.execute(id: "session.open", params: [
+                "typeId": .string(typeId),
+                "name": .string(name),
+                "args": .object(["event_id": .string(eventId)]),
+            ])
+        }
+        if claim == .inFlight { throw EventSessionPending() }
     }
 
     /// Cancels the automatic session entry for an event whose session was created on demand.
@@ -2701,17 +2706,24 @@ final class CalendarDetectionAgent: WidgetBackgroundAgent {
             return
         }
 
-        var desired: Set<String> = []
-        for e in entries {
-            desired.insert(e.key)
+        // Held to the store as it is now (the plan's calendar read is older than a session linked since), after the workspace is
+        // known: an entry about to fire takes the event's create claim here, and a claim without an add would block the retry.
+        let sync = PrepReconciler.sync(entries: entries, store: .shared)
+        let desired = sync.desired
+        for e in sync.add {
             let iso = ISO8601DateFormatter().string(from: e.at)
             // add is idempotent on --key — re-adding replaces the entry.
-            _ = try? await s.tools.call(
-                server: "work42-session", tool: "schedule_add",
-                arguments: [
-                    "type": .string(e.typeId), "workspace": .string(workspace), "name": .string(e.title),
-                    "at": .string(iso), "args": .object(["event_id": .string(e.eventId)]), "key": .string(e.key),
-                ], session: nil)
+            do {
+                _ = try await s.tools.call(
+                    server: "work42-session", tool: "schedule_add",
+                    arguments: [
+                        "type": .string(e.typeId), "workspace": .string(workspace), "name": .string(e.title),
+                        "at": .string(iso), "args": .object(["event_id": .string(e.eventId)]), "key": .string(e.key),
+                    ], session: nil)
+            } catch {
+                // Not scheduled, so nothing is being created: the next cycle may ask again.
+                try? PluginStore.shared.releaseCreate(eventId: e.eventId)
+            }
         }
 
         // Cancel keys we previously added that are no longer desired.
