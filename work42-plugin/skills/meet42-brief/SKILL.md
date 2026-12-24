@@ -93,6 +93,8 @@ Initials are the first letters of the first and last word of the name (else the 
 - Style only with the Tailwind classes and `wk-*` recipes the templates use (see the `work42-artifact` skill for the full
   vocabulary): semantic colours (`text-label`, `bg-card`, `text-success-ink`), the type scale (`text-md`, `text-lg`), and
   `<i data-sf="…">` SF Symbols. Never a hex colour, a palette class (`bg-blue-500`, `text-white`) or an arbitrary font size.
+  Every artifact shares one kit stylesheet, so `artifact_set` refuses a class it does not define (such as `w-[37px]`):
+  write a one-off value as an inline `style="…"`, the way the templates do.
   No network requests, no external scripts, fonts or images.
 - Be specific: who is the user meeting, what is each person waiting on, what is the state of each item. No filler.
 - Never invent. If you could not find something, leave the section out or say it wasn't found.

@@ -80,4 +80,6 @@ Initials are the first letters of the first and last word of the name (else the 
   come from the transcript, never from memory.
 - Style only with the Tailwind classes and `wk-*` recipes the templates use (see the `work42-artifact` skill): semantic
   colours, the type scale and `<i data-sf="…">` SF Symbols; never a hex colour, a palette class or an arbitrary font size.
+  Every artifact shares one kit stylesheet, so `artifact_set` refuses a class it does not define (such as `w-[37px]`):
+  write a one-off value as an inline `style="…"`, the way the templates do.
   No network requests, no external scripts, fonts or images.
