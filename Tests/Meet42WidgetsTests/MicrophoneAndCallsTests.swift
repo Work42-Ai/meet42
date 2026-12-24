@@ -440,10 +440,10 @@ struct NoCommandsTests {
         #expect(!FileManager.default.fileExists(atPath: Self.repo.appendingPathComponent("work42-plugin/extension/Sources/ShellStreaming.swift").path))
     }
 
-    @Test("plugin.yaml is 2.7.0 on SDK 4.0.0 and does not ask to run commands")
+    @Test("plugin.yaml is 2.7.1 on SDK 4.0.0 and does not ask to run commands")
     func manifest() throws {
         let manifest = try String(contentsOf: Self.repo.appendingPathComponent("work42-plugin/plugin.yaml"), encoding: .utf8)
-        #expect(manifest.contains("\nversion: 2.7.0\n"))
+        #expect(manifest.contains("\nversion: 2.7.1\n"))
         #expect(manifest.contains("\nsdk_version: 4.0.0\n"))
         #expect(!manifest.contains("run-commands"))
     }
